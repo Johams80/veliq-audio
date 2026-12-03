@@ -1,0 +1,22 @@
+/* Defaults mirror src/config/theme.ts; applyTheme() overwrites them at runtime. */
+:root {
+  --bg-base: #0a0b0e;
+  --bg-elevated: #12151c;
+  --accent-primary: #00e5ff;
+  --accent-secondary: #8b5cf6;
+  --text-primary: #e8ecf4;
+  --text-muted: #8a93a6;
+
+  --bg-sunken: color-mix(in srgb, var(--bg-base) 70%, black);
+  --line: color-mix(in srgb, var(--text-muted) 22%, transparent);
+  --line-strong: color-mix(in srgb, var(--text-muted) 40%, transparent);
+  --accent-primary-soft: color-mix(in srgb, var(--accent-primary) 16%, transparent);
+  --accent-secondary-soft: color-mix(in srgb, var(--accent-secondary) 18%, transparent);
+  --danger: #ff3b5c;
+  --warn: #ffd166;
+
+  --radius: 10px;
+  --radius-sm: 6px;
+  --font-ui: 'Inter', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+}

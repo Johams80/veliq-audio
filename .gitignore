@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+.vite/
+src-tauri/target/
+.env
+.env.*
+
+# Personal test music for the dev-only loader (Settings → System → Load test songs)
+songs-artifacts/
+native-build.log
+src-tauri/gen/

@@ -1,0 +1,440 @@
+/**
+ * Native engine adapter (Tauri v2 shell). The Rust engine in src-tauri does the
+ * decoding, processing and output on the OS real-time audio thread; this class
+ * only sends commands and turns telemetry events back into the same shapes the
+ * UI already reads from the web engine.
+ *
+ * macOS: CoreAudio, with exclusive (hog) mode and the device switched to each
+ * track's own sample rate. Other desktop platforms get shared-mode output
+ * through the same code (reported as such). There is no fallback to fake
+ * playback: if the native engine fails, the error is shown.
+ */
+import type { EqBand } from '../dsp/parametricEq';
+import type { CrossfeedLevel } from '../dsp/crossfeed';
+import { APP_CONFIG } from '../../config/app.config';
+import type { QuickScan } from '../dsp/loudness';
+import type { WaveformPeaks } from '../dsp/waveformPeaks';
+import { sniffMetadata } from '../io/decode';
+import { diagnostics } from '../diagnostics/diagnostics';
+import { invoke, isTauri, listen, setNativeOutput, type NativeOutputInfo } from '../../platform/tauri';
+import { loadPersisted, savePersisted } from '../../state/persist';
+import type { AudioEngineAdapter, EngineEvents, LoadedTrackInfo, SignalPath, TelemetrySource } from './AudioEngineAdapter';
+import { buildLatency } from './latency';
+import type { AbMode, LatencyBreakdown } from './protocol';
+
+const WAVEFORM_BUCKETS = 4096;
+const MAX_QUEUED_METERS = 64;
+const MAX_QUEUED_COLUMNS = 8;
+
+interface LoadReply {
+  trackId: number;
+  sampleRate: number;
+  channels: number;
+  frames: number;
+  durationSec: number;
+  bitDepth: number | null;
+  codec: string;
+  scan: { integratedLufs: number | null; samplePeakDbfs: number; clippedSamples: number; clipEvents: number; durationSec: number };
+  waveform: number[][];
+  waveformBuckets: number;
+  output: NativeOutputInfo;
+}
+
+interface TelemetryEvent {
+  meter: number[];
+  spectrum: number[] | null;
+  position: number;
+  playing: boolean;
+  ended: number;
+  latencySamples: number | null;
+  overruns: number;
+  worstCallbackRatio: number;
+}
+
+interface AnalysisEvent {
+  trackId: number;
+  integratedLufs: number | null;
+  loudnessRangeLu: number;
+  samplePeakDbfs: number;
+  truePeakDbtp: number;
+  rmsDbfs: number;
+  crestFactorDb: number;
+  durationSec: number;
+}
+
+type EngineCmd =
+  | { type: 'play' }
+  | { type: 'pause' }
+  | { type: 'seek'; sample: number }
+  | { type: 'loop'; a: number; b: number; enabled: boolean }
+  | { type: 'ab'; mode: AbMode }
+  | { type: 'volume'; db: number }
+  | { type: 'tone'; bassDb: number; trebleDb: number; balance: number }
+  | { type: 'eq'; bands: EqBand[]; preampDb: number }
+  | { type: 'crossfeed'; level: CrossfeedLevel }
+  | { type: 'gain'; db: number }
+  | { type: 'rawGain'; db: number }
+  | { type: 'limiter'; enabled: boolean; ceilingDbtp: number }
+  | { type: 'visible'; visible: boolean }
+  | { type: 'fftSize'; size: number };
+
+interface NativePrefs {
+  /** Output device name, or null to follow the system default. */
+  device: string | null;
+  exclusive: boolean;
+  bufferMs: number;
+  /** Upsample to the highest rate the device supports. */
+  upsample?: boolean;
+}
+
+/** Limiter look-ahead, computed exactly as the Rust engine does (detector group delay + look-ahead). */
+function limiterLatency(sampleRate: number): number {
+  const L = APP_CONFIG.audio.limiter;
+  return 12 + Math.max(1, Math.round((L.lookaheadMs / 1000) * sampleRate));
+}
+
+const PREFS_KEY = 'output.native.v2';
+
+/** v2 keeps exclusive and upsampling from v1 but not a fixed device: devices picked while
+ *  route following was broken (before v2) left VELIQ stuck on the speakers. */
+function loadPrefs(): NativePrefs {
+  const v2 = loadPersisted<NativePrefs | null>(PREFS_KEY, null);
+  if (v2) return v2;
+  const v1 = loadPersisted<NativePrefs>('output.native.v1', { device: null, exclusive: false, bufferMs: 0 });
+  return { ...v1, device: null };
+}
+
+export class TauriNativeAdapter implements AudioEngineAdapter {
+  readonly kind = 'tauri-native' as const;
+
+  /** The native engine is used whenever VELIQ runs inside its Tauri shell. */
+  static isAvailable(): boolean {
+    return isTauri();
+  }
+
+  private listeners: Partial<EngineEvents>[] = [];
+  private unlisten: (() => void)[] = [];
+  private prefs: NativePrefs = loadPrefs();
+  private info: NativeOutputInfo | null = null;
+  private meters: Float32Array[] = [];
+  private columns: Float32Array[] = [];
+  private pos = 0;
+  private playing = false;
+  private seq = 0;
+  private current: { id: number; peaks: WaveformPeaks; sourceRate: number } | null = null;
+  private artworkUrl: string | null = null;
+  private limiterOn: boolean = APP_CONFIG.audio.limiter.defaultEnabled;
+  private latencySamples: number | null = null;
+  private volumeDb = 0;
+  private ready: Promise<void>;
+
+  constructor() {
+    this.ready = this.init();
+  }
+
+  private async init(): Promise<void> {
+    this.unlisten.push(await listen<TelemetryEvent>('veliq://telemetry', (t) => this.onTelemetry(t)));
+    this.unlisten.push(await listen<AnalysisEvent>('veliq://analysis', (a) => this.onAnalysis(a)));
+    this.unlisten.push(
+      await listen<NativeOutputInfo>('veliq://route', (info) => {
+        const prev = this.info;
+        this.setInfo(info);
+        // Volume-key changes also arrive here; only log real route changes.
+        if (!prev || prev.deviceName !== info.deviceName || prev.exclusiveHeld !== info.exclusiveHeld || prev.error !== info.error) {
+          diagnostics.log('route', `output now “${info.deviceName}”${info.exclusiveHeld ? ' (exclusive)' : ''}${info.error ? ` · ${info.error}` : ''}`);
+        }
+        this.emit('latency');
+      }),
+    );
+    try {
+      this.setInfo(await invoke<NativeOutputInfo>('set_output', this.outputArgs()));
+    } catch (e) {
+      this.emit('error', `Native output: ${String(e)}`);
+    }
+    if (typeof document !== 'undefined') {
+      const sync = () => void this.cmd({ type: 'visible', visible: document.visibilityState !== 'hidden' });
+      document.addEventListener('visibilitychange', sync);
+    }
+  }
+
+  private setInfo(info: NativeOutputInfo): void {
+    // The engine went back to the system default (the chosen device was unplugged, or a new one
+    // was plugged in): forget the saved choice so the next launch does the same.
+    if (info.followDefault && this.prefs.device !== null) {
+      this.prefs = { ...this.prefs, device: null };
+      savePersisted(PREFS_KEY, this.prefs);
+    }
+    const wasHw = !!this.info?.hwVolume;
+    this.info = info;
+    // With a hardware volume control the knob drives the device, and the digital path stays at
+    // unity (bit-exact). Without one (HDMI, many DACs) the knob is a digital gain in the engine.
+    if (!!info.hwVolume !== wasHw) void this.cmd({ type: 'volume', db: info.hwVolume ? 0 : this.volumeDb });
+    setNativeOutput(info);
+    diagnostics.attachNative(info);
+  }
+
+  /** The buffer is chosen by the engine for each stream rate (about 23 ms); upsampling is on unless turned off. */
+  private outputArgs() {
+    return { device: this.prefs.device, exclusive: this.prefs.exclusive, bufferFrames: 0, upsample: this.prefs.upsample ?? true };
+  }
+
+  async setUpsample(on: boolean): Promise<void> {
+    this.prefs = { ...this.prefs, upsample: on };
+    savePersisted(PREFS_KEY, this.prefs);
+    await this.applyOutput();
+  }
+
+  on(events: Partial<EngineEvents>): () => void {
+    this.listeners.push(events);
+    return () => {
+      this.listeners = this.listeners.filter((l) => l !== events);
+    };
+  }
+
+  private emit<K extends keyof EngineEvents>(k: K, ...args: Parameters<EngineEvents[K]>): void {
+    for (const l of this.listeners) (l[k] as ((...a: Parameters<EngineEvents[K]>) => void) | undefined)?.(...args);
+  }
+
+  private cmd(cmd: EngineCmd): Promise<void> {
+    for (const [k, v] of Object.entries(cmd)) {
+      if (typeof v === 'number' && !Number.isFinite(v)) return Promise.resolve(this.emit('error', `Native engine: ${cmd.type}.${k} is not a number`));
+    }
+    return invoke<void>('engine_cmd', { cmd }).catch((e: unknown) => this.emit('error', `Native engine: ${String(e)}`));
+  }
+
+  private onTelemetry(t: TelemetryEvent): void {
+    if (t.meter[7] > 0) {
+      this.meters.push(Float32Array.from(t.meter));
+      if (this.meters.length > MAX_QUEUED_METERS) this.meters.shift();
+    }
+    if (t.spectrum) {
+      const col = new Float32Array(t.spectrum.length);
+      for (let i = 0; i < col.length; i++) col[i] = t.spectrum[i] / 10;
+      this.columns.push(col);
+      if (this.columns.length > MAX_QUEUED_COLUMNS) this.columns.shift();
+    }
+    this.pos = t.position;
+    this.playing = t.playing;
+    if (t.latencySamples !== null) {
+      this.latencySamples = t.latencySamples;
+      this.emit('latency');
+    }
+    if (t.overruns > 0 || t.worstCallbackRatio > 0) diagnostics.onNative(t.overruns, t.worstCallbackRatio);
+    for (let i = 0; i < t.ended; i++) {
+      diagnostics.log('track', 'ended');
+      this.emit('ended');
+    }
+  }
+
+  private onAnalysis(a: AnalysisEvent): void {
+    if (!this.current || a.trackId !== this.current.id) return;
+    this.emit('analysis', {
+      trackId: a.trackId,
+      loudness: {
+        integratedLufs: a.integratedLufs ?? -Infinity,
+        loudnessRangeLu: a.loudnessRangeLu,
+        samplePeakDbfs: a.samplePeakDbfs,
+        truePeakDbtp: a.truePeakDbtp,
+        rmsDbfs: a.rmsDbfs,
+        crestFactorDb: a.crestFactorDb,
+        durationSec: a.durationSec,
+      },
+      peaks: this.current.peaks,
+    });
+  }
+
+  async load(file: File): Promise<LoadedTrackInfo> {
+    await this.ready;
+    const meta = await sniffMetadata(file);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const id = ++this.seq;
+    const ext = file.name.includes('.') ? (file.name.split('.').pop() ?? '') : '';
+    diagnostics.log('track', `load #${id} (native decode)`);
+    const r = await invoke<LoadReply>('load_track', bytes, {
+      headers: { 'x-track-id': String(id), 'x-ext': ext, 'x-buckets': String(WAVEFORM_BUCKETS) },
+    });
+    this.setInfo(r.output);
+    this.current = { id, sourceRate: r.sampleRate, peaks: { buckets: r.waveformBuckets, channels: r.waveform.map((w) => Float32Array.from(w)) } };
+    this.pos = 0;
+    this.latencySamples = null;
+    if (this.artworkUrl) URL.revokeObjectURL(this.artworkUrl);
+    const { picture, ...metadata } = meta;
+    this.artworkUrl = picture ? URL.createObjectURL(new Blob([picture.data as BlobPart], { type: picture.mime })) : null;
+    const scan: QuickScan = {
+      integratedLufs: r.scan.integratedLufs ?? -Infinity,
+      samplePeakDbfs: r.scan.samplePeakDbfs,
+      clippedSamples: r.scan.clippedSamples,
+      clipEvents: r.scan.clipEvents,
+      durationSec: r.scan.durationSec,
+    };
+    return {
+      id,
+      fileName: file.name,
+      fileSize: file.size,
+      metadata: { ...metadata, sampleRate: metadata.sampleRate ?? r.sampleRate, bitDepth: metadata.bitDepth ?? r.bitDepth ?? undefined },
+      artworkUrl: this.artworkUrl,
+      decodedRate: r.sampleRate,
+      contextRate: r.output.streamRate,
+      resampledOnDecode: r.output.converted,
+      durationSec: r.durationSec,
+      frames: r.frames,
+      sourceChannels: r.channels,
+      scan,
+    };
+  }
+
+  async play(): Promise<void> {
+    await this.cmd({ type: 'play' });
+  }
+
+  pause(): void {
+    void this.cmd({ type: 'pause' });
+  }
+
+  private toSourceSamples(seconds: number): number {
+    return Math.max(0, Math.round(seconds * (this.current?.sourceRate ?? 44100)));
+  }
+
+  seek(seconds: number): void {
+    void this.cmd({ type: 'seek', sample: this.toSourceSamples(seconds) });
+  }
+
+  setLoop(aSec: number, bSec: number, enabled: boolean): void {
+    void this.cmd({ type: 'loop', a: this.toSourceSamples(aSec), b: this.toSourceSamples(bSec), enabled });
+  }
+
+  setAb(mode: AbMode): void {
+    void this.cmd({ type: 'ab', mode });
+  }
+
+  setVolumeDb(db: number): void {
+    // Muted is −∞ dB, which JSON cannot carry (it becomes null); −1000 dB is silence too.
+    this.volumeDb = Number.isFinite(db) ? db : -1000;
+    if (this.info?.hwVolume) {
+      void invoke<void>('set_hw_volume', { db: Number.isFinite(db) ? db : null }).catch((e: unknown) => this.emit('error', `Native volume: ${String(e)}`));
+      return;
+    }
+    void this.cmd({ type: 'volume', db: this.volumeDb });
+  }
+
+  setLimiter(enabled: boolean, ceilingDbtp: number): void {
+    this.limiterOn = enabled;
+    void this.cmd({ type: 'limiter', enabled, ceilingDbtp });
+  }
+
+  get outputBuffer(): number {
+    return this.prefs.bufferMs;
+  }
+
+  setOutputBuffer(ms: number): void {
+    this.prefs = { ...this.prefs, bufferMs: Math.max(0, Math.min(500, Math.round(ms))) };
+    savePersisted(PREFS_KEY, this.prefs);
+    void this.applyOutput();
+  }
+
+  /** macOS: take or release exclusive (hog) access to the output device. */
+  async setExclusive(on: boolean): Promise<void> {
+    this.prefs = { ...this.prefs, exclusive: on };
+    savePersisted(PREFS_KEY, this.prefs);
+    await this.applyOutput();
+  }
+
+  get exclusiveRequested(): boolean {
+    return this.prefs.exclusive;
+  }
+
+  private async applyOutput(): Promise<void> {
+    try {
+      const info = await invoke<NativeOutputInfo>('set_output', this.outputArgs());
+      this.setInfo(info);
+      diagnostics.log('output', `native: “${info.deviceName}” · ${info.streamRate} Hz${info.upsampled ? ` (upsampled ${info.upsampleFactor}× from ${info.engineRate} Hz)` : ''}${info.deviceBits ? ` · ${info.deviceBits}-bit` : ''} · ${info.exclusiveHeld ? 'exclusive' : 'shared'} · buffer ${info.bufferFrames} frames`);
+      if (info.error) this.emit('error', info.error);
+      this.emit('latency');
+    } catch (e) {
+      this.emit('error', `Native output: ${String(e)}`);
+    }
+  }
+
+  setFftSize(size: number): void {
+    void this.cmd({ type: 'fftSize', size });
+  }
+
+  setCrossfeed(level: CrossfeedLevel): void {
+    void this.cmd({ type: 'crossfeed', level });
+  }
+
+  setEq(bands: EqBand[], preampDb: number): void {
+    void this.cmd({ type: 'eq', bands, preampDb: Number.isFinite(preampDb) ? preampDb : 0 });
+  }
+
+  setTone(bassDb: number, trebleDb: number, balance: number): void {
+    void this.cmd({ type: 'tone', bassDb, trebleDb, balance });
+  }
+
+  setNormalizeGainDb(db: number): void {
+    void this.cmd({ type: 'gain', db });
+  }
+
+  setRawGainDb(db: number): void {
+    void this.cmd({ type: 'rawGain', db });
+  }
+
+  async setSink(deviceId: string): Promise<void> {
+    this.prefs = { ...this.prefs, device: deviceId === 'default' || deviceId === '' ? null : deviceId };
+    savePersisted(PREFS_KEY, this.prefs);
+    await this.applyOutput();
+  }
+
+  telemetry(): TelemetrySource {
+    return {
+      drainMeters: (cb) => {
+        const m = this.meters;
+        this.meters = [];
+        m.forEach(cb);
+        return m.length;
+      },
+      drainSpectrum: (cb) => {
+        const c = this.columns;
+        this.columns = [];
+        c.forEach((col) => cb(col, col.length));
+        return c.length;
+      },
+      positionSamples: () => this.pos,
+      // Meter frames and positions come from the engine, which runs at the file's rate.
+      sampleRate: () => this.info?.engineRate || this.info?.streamRate || 44100,
+      isPlaying: () => this.playing,
+    };
+  }
+
+  private chain(): LatencyBreakdown | null {
+    const rate = this.info?.engineRate || this.info?.streamRate;
+    if (!rate) return null;
+    const lim = this.latencySamples ?? (this.limiterOn ? limiterLatency(rate) : 0);
+    return buildLatency([{ id: 'tone', samples: 0 }, { id: 'eq', samples: 0 }, { id: 'normalize', samples: 0 }, ...(lim > 0 ? [{ id: 'truePeakLimiter' as const, samples: lim }] : [])]);
+  }
+
+  signalPath(): SignalPath {
+    const i = this.info;
+    return {
+      sourceRate: this.current?.sourceRate ?? null,
+      contextRate: i?.streamRate || null,
+      deviceRate: i && i.deviceRate > 0 ? i.deviceRate : null,
+      osMixer: i ? (i.exclusiveHeld ? 'exclusive' : 'shared') : 'unknown',
+      baseLatencySec: i?.streamRate ? i.bufferFrames / i.streamRate : null,
+      outputLatencySec: null,
+      chain: this.chain(),
+      telemetry: 'native-ipc',
+      spectrumSource: 'native-stft',
+    };
+  }
+
+  analyser(): AnalyserNode | null {
+    return null;
+  }
+
+  async dispose(): Promise<void> {
+    this.unlisten.forEach((u) => u());
+    this.unlisten = [];
+    if (this.artworkUrl) URL.revokeObjectURL(this.artworkUrl);
+  }
+}

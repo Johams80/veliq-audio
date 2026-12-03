@@ -1,0 +1,103 @@
+import type { LoudnessReport, QuickScan } from '../dsp/loudness';
+import type { WaveformPeaks } from '../dsp/waveformPeaks';
+import type { TrackMetadata } from '../io/metadata';
+import type { EqBand } from '../dsp/parametricEq';
+import type { CrossfeedLevel } from '../dsp/crossfeed';
+import type { AbMode, LatencyBreakdown } from './protocol';
+
+export interface LoadedTrackInfo {
+  id: number;
+  fileName: string;
+  fileSize: number;
+  /** Tags and format facts (embedded picture bytes are stripped; see artworkUrl). */
+  metadata: Omit<TrackMetadata, 'picture'>;
+  /** Object URL of embedded cover art, or null. */
+  artworkUrl: string | null;
+  decodedRate: number;
+  contextRate: number;
+  resampledOnDecode: boolean;
+  durationSec: number;
+  frames: number;
+  sourceChannels: number;
+  /** Pre-playback scan (loudness, sample peak, clipping); null if it could not run in time. */
+  scan: QuickScan | null;
+}
+
+export interface AnalysisResult {
+  trackId: number;
+  loudness: LoudnessReport;
+  peaks: WaveformPeaks;
+}
+
+/** Signal-path facts for Diagnostics. `null` means "not observable here". */
+export interface SignalPath {
+  sourceRate: number | null;
+  contextRate: number | null;
+  deviceRate: number | null;
+  osMixer: 'shared' | 'exclusive' | 'unknown';
+  baseLatencySec: number | null;
+  outputLatencySec: number | null;
+  chain: LatencyBreakdown | null;
+  telemetry: 'shared-memory' | 'message-port' | 'native-ipc';
+  spectrumSource: 'worklet-stft' | 'analyser-node' | 'native-stft';
+}
+
+/** Read side of the engine's high-rate telemetry (polled from rAF, never React state). */
+export interface TelemetrySource {
+  /** Delivers every unread meter frame (METER_STRIDE floats). */
+  drainMeters(cb: (frame: Float32Array) => void): number;
+  /** Delivers unread spectrum columns in dBFS. Returns columns delivered. */
+  drainSpectrum(cb: (column: Float32Array, bins: number) => void): number;
+  positionSamples(): number;
+  sampleRate(): number;
+  isPlaying(): boolean;
+}
+
+export interface EngineEvents {
+  ended(): void;
+  analysis(result: AnalysisResult): void;
+  /** Late quick scan (only when it missed the pre-playback timeout). */
+  scan(result: { trackId: number; scan: QuickScan }): void;
+  error(message: string): void;
+  /** Processed-path latency changed; re-read signalPath(). */
+  latency(): void;
+}
+
+export interface AudioEngineAdapter {
+  readonly kind: 'web-audio' | 'tauri-native';
+  load(file: File): Promise<LoadedTrackInfo>;
+  play(): Promise<void>;
+  pause(): void;
+  seek(seconds: number): void;
+  setLoop(aSec: number, bSec: number, enabled: boolean): void;
+  setAb(mode: AbMode): void;
+  setVolumeDb(db: number): void;
+  setLimiter(enabled: boolean, ceilingDbtp: number): void;
+  /** Output buffer requested from the browser, ms (0 = its 'playback' default). */
+  readonly outputBuffer: number;
+  /** Applies when the audio graph is next built (the store reloads the current track to apply it now). */
+  setOutputBuffer(ms: number): void;
+  setFftSize(size: number): void;
+  setTone(bassDb: number, trebleDb: number, balance: number): void;
+  /** Parametric EQ: bands and pre-amp (an empty list with 0 dB = bypassed, bit-exact). */
+  setEq(bands: EqBand[], preampDb: number): void;
+  /** Headphone crossfeed: 0 off, 1 light, 2 medium, 3 strong. */
+  setCrossfeed(level: CrossfeedLevel): void;
+  /** Processed-path gain for loudness normalization, dB. */
+  setNormalizeGainDb(db: number): void;
+  /** Original-path gain for level-matched A/B, dB. */
+  setRawGainDb(db: number): void;
+  setSink(deviceId: string): Promise<void>;
+  /** Native app only (macOS): exclusive (hog) access to the output device. */
+  setExclusive?(on: boolean): Promise<void>;
+  /** Native: upsample to the highest rate the output device supports. */
+  setUpsample?(on: boolean): Promise<void>;
+  /** Native app only: whether exclusive output is currently requested. */
+  readonly exclusiveRequested?: boolean;
+  telemetry(): TelemetrySource;
+  signalPath(): SignalPath;
+  /** Fallback spectrum source when shared telemetry is unavailable. */
+  analyser(): AnalyserNode | null;
+  on(events: Partial<EngineEvents>): () => void;
+  dispose(): Promise<void>;
+}

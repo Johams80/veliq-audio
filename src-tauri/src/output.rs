@@ -1,0 +1,1389 @@
+//! Native output: one control thread owns the cpal stream (streams are not
+//! Send on every platform), and the stream's real-time callback owns the engine.
+//!
+//! - The device runs at the track's own sample rate whenever it can (the
+//!   nominal rate is switched); otherwise the track is converted once,
+//!   offline, with a band-limited resampler, and that is reported.
+//! - Exclusive mode (macOS hog mode) keeps every other app off the device.
+//! - The callback runs on the OS's real-time audio thread, which the system
+//!   does not throttle when VELIQ is in the background.
+
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Instant;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use serde::{Deserialize, Serialize};
+use veliq_core::crossfeed::CrossfeedLevel;
+use veliq_core::eq::{BandKind, EqBand, EqSettings};
+use veliq_core::resample::{resample, StreamUpsampler};
+use veliq_core::tone::ToneSettings;
+use veliq_core::{AbMode, Engine, EngineConfig, Track};
+
+use crate::platform::{self, DeviceInfo};
+use crate::telemetry::{CallbackSink, SharedTelemetry};
+
+/// Commands from the UI (JSON over IPC).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum EngineCmd {
+    Play,
+    Pause,
+    Seek {
+        sample: usize,
+    },
+    Loop {
+        a: usize,
+        b: usize,
+        enabled: bool,
+    },
+    Ab {
+        mode: String,
+    },
+    Volume {
+        db: f64,
+    },
+    Tone {
+        bass_db: f64,
+        treble_db: f64,
+        balance: f64,
+    },
+    Gain {
+        db: f64,
+    },
+    RawGain {
+        db: f64,
+    },
+    Limiter {
+        enabled: bool,
+        ceiling_dbtp: f64,
+    },
+    Visible {
+        visible: bool,
+    },
+    FftSize {
+        size: usize,
+    },
+    Eq {
+        bands: Vec<EqBandDto>,
+        preamp_db: f64,
+    },
+    Crossfeed {
+        level: u8,
+    },
+}
+
+/// One parametric EQ band as the UI sends it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EqBandDto {
+    pub kind: String,
+    pub freq: f64,
+    pub gain_db: f64,
+    pub q: f64,
+    pub enabled: bool,
+}
+
+fn eq_settings(bands: &[EqBandDto], preamp_db: f64) -> EqSettings {
+    let conv: Vec<EqBand> = bands
+        .iter()
+        .take(veliq_core::eq::MAX_BANDS)
+        .map(|b| EqBand {
+            kind: match b.kind.as_str() {
+                "lowShelf" => BandKind::LowShelf,
+                "highShelf" => BandKind::HighShelf,
+                "lowCut" => BandKind::LowCut,
+                "highCut" => BandKind::HighCut,
+                _ => BandKind::Bell,
+            },
+            freq: if b.freq.is_finite() { b.freq } else { 1000.0 },
+            gain_db: if b.gain_db.is_finite() {
+                b.gain_db
+            } else {
+                0.0
+            },
+            q: if b.q.is_finite() { b.q } else { 1.0 },
+            enabled: b.enabled,
+        })
+        .collect();
+    EqSettings::from_slice(
+        &conv,
+        if preamp_db.is_finite() {
+            preamp_db
+        } else {
+            0.0
+        },
+    )
+}
+
+/// Commands to the audio thread (never allocate on the receiving side).
+enum Cmd {
+    Load(Arc<Track>),
+    Engine(EngineCmd),
+    Analyzer(Option<veliq_core::spectrum::SpectrumAnalyzer>),
+    /// Parametric EQ, converted on the control thread (plain data: no allocation on the audio thread).
+    Eq(EqSettings),
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputInfo {
+    pub platform: &'static str,
+    pub device_name: String,
+    pub follow_default: bool,
+    pub exclusive_supported: bool,
+    pub exclusive_requested: bool,
+    pub exclusive_held: bool,
+    /// Rate the stream (and engine) runs at.
+    pub stream_rate: u32,
+    /// Rate the hardware reports after we asked for `stream_rate` (macOS); 0 if unknown.
+    pub device_rate: f64,
+    pub buffer_frames: u32,
+    /// Whether the requested fixed buffer was accepted (else the device default is used).
+    pub buffer_fixed: bool,
+    pub source_rate: u32,
+    /// The device could not run at the file's rate, so the track was converted.
+    pub converted: bool,
+    /// Upsampling to the highest rate the device supports is on.
+    pub upsample: bool,
+    /// This track plays upsampled (an integer multiple of its own rate).
+    pub upsampled: bool,
+    /// Rate the engine (tone, normalize, limiter, meters, positions) runs at.
+    pub engine_rate: u32,
+    /// Stream rate ÷ engine rate (1 = no upsampling).
+    pub upsample_factor: u32,
+    /// Bits per sample the hardware runs at (0 = not reported) and whether it is float.
+    pub device_bits: u32,
+    pub device_float: bool,
+    pub error: Option<String>,
+    pub devices: Vec<DeviceInfo>,
+    /// The output device's own volume control, when it has one: VELIQ's knob drives it.
+    pub hw_volume: Option<platform::HwVolume>,
+}
+
+pub struct LoadInfo {
+    pub output: OutputInfo,
+}
+
+pub enum Ctl {
+    Load {
+        track: Arc<Track>,
+        reply: Sender<Result<LoadInfo, String>>,
+    },
+    Engine(EngineCmd),
+    SetOutput {
+        device: Option<String>,
+        exclusive: bool,
+        /// 0 = chosen automatically for the stream rate.
+        buffer_frames: u32,
+        upsample: bool,
+        reply: Sender<Result<OutputInfo, String>>,
+    },
+    Info(Sender<OutputInfo>),
+    /// Hardware volume in dB; `None` mutes.
+    HwVolume(Option<f64>),
+    /// The stream with this generation reported an error (device reset, unplugged, hog change).
+    StreamError(u64),
+    RouteChanged,
+    Shutdown,
+}
+
+#[derive(Clone)]
+struct Mirror {
+    volume_db: f64,
+    tone: ToneSettings,
+    gain_db: f64,
+    raw_gain_db: f64,
+    limiter_on: bool,
+    ceiling: f64,
+    ab: AbMode,
+    visible: bool,
+    fft_size: usize,
+    eq: EqSettings,
+    crossfeed: u8,
+}
+
+struct Control {
+    ctl_tx: Sender<Ctl>,
+    telemetry: SharedTelemetry,
+    on_route: Box<dyn Fn(OutputInfo) + Send>,
+    /// The running output: a cpal stream, or on macOS a direct HAL stream (dropping it stops it).
+    stream: Option<Box<dyn std::any::Any>>,
+    audio_tx: Option<Sender<Cmd>>,
+    stream_rate: u32,
+    device_name: String,
+    follow_default: bool,
+    /// While VELIQ holds a device exclusively in "System default" mode, macOS moves the
+    /// system default to some other device. The held device is pinned here so VELIQ does not
+    /// chase that change (which would hand the new default exclusive too, and so on).
+    pinned: Option<String>,
+    /// The device the stream is on. Kept because cpal stops listing a device while this
+    /// process holds it exclusively, so looking it up again by name would fail.
+    current_device: Option<cpal::Device>,
+    /// Output devices present at the last check, to tell a newly connected device (follow it)
+    /// from a default change caused by VELIQ's own exclusive access (ignore it).
+    known_devices: Vec<String>,
+    /// The system default output before VELIQ took exclusive access (macOS moves the default
+    /// away from a held device and never moves it back); restored when VELIQ lets go.
+    default_before_hog: Option<String>,
+    /// Counters from the direct output callback, traced for a few seconds after each start.
+    io_stats: Option<std::sync::Arc<platform::IoStats>>,
+    io_last_calls: u64,
+    io_traces_left: u32,
+    /// CoreAudio ID of the device VELIQ holds exclusively (to release it even once it vanished).
+    held_id: Option<u32>,
+    /// A device macOS refuses to start (seen after headphones are re-plugged): played around
+    /// on another output, and re-tested every couple of seconds.
+    unstartable: Option<(String, Instant)>,
+    /// When each output was first seen. Taking exclusive access within moments of macOS creating
+    /// a device (headphones just plugged in) leaves it unable to start, so a new device plays
+    /// shared first and is taken exclusively once it has settled.
+    first_seen: std::collections::HashMap<String, Instant>,
+    exclusive_due: Option<Instant>,
+    /// Last route report sent to the UI, so identical notifications are not repeated.
+    last_route: String,
+    /// Bumped for every stream opened, so errors from streams already replaced are ignored.
+    stream_gen: u64,
+    recent_errors: Vec<std::time::Instant>,
+    exclusive_requested: bool,
+    exclusive_held: bool,
+    buffer_frames: u32,
+    /// Requested buffer (0 = automatic: about 23 ms at the stream rate).
+    buffer_req: u32,
+    upsample: bool,
+    /// Rate the engine runs at, and the integer factor the output callback upsamples by.
+    engine_rate: u32,
+    factor: u32,
+    phys: Option<platform::PhysFormat>,
+    buffer_fixed: bool,
+    mirror: Mirror,
+    /// The track as decoded, and as played (converted only if the device needs it).
+    source: Option<Arc<Track>>,
+    playing: Option<Arc<Track>>,
+    error: Option<String>,
+    garbage_tx: Sender<Arc<Track>>,
+}
+
+pub fn spawn(telemetry: SharedTelemetry, on_route: Box<dyn Fn(OutputInfo) + Send>) -> Sender<Ctl> {
+    let (ctl_tx, ctl_rx) = mpsc::channel::<Ctl>();
+    // Tracks the engine let go of are freed here, never on the audio thread.
+    let (garbage_tx, garbage_rx) = mpsc::channel::<Arc<Track>>();
+    std::thread::Builder::new()
+        .name("veliq-free".into())
+        .spawn(move || {
+            for t in garbage_rx {
+                drop(t)
+            }
+        })
+        .ok();
+    let tx = ctl_tx.clone();
+    std::thread::Builder::new()
+        .name("veliq-output".into())
+        .spawn(move || {
+            let mut c = Control {
+                ctl_tx: tx,
+                telemetry,
+                on_route,
+                stream: None,
+                audio_tx: None,
+                stream_rate: 0,
+                device_name: String::new(),
+                follow_default: true,
+                pinned: None,
+                current_device: None,
+                known_devices: Vec::new(),
+                default_before_hog: None,
+                io_stats: None,
+                io_last_calls: 0,
+                io_traces_left: 0,
+                held_id: None,
+                unstartable: None,
+                first_seen: std::collections::HashMap::new(),
+                exclusive_due: None,
+                last_route: String::new(),
+                stream_gen: 0,
+                recent_errors: Vec::new(),
+                exclusive_requested: false,
+                exclusive_held: false,
+                buffer_frames: 1024,
+                buffer_req: 0,
+                upsample: true,
+                engine_rate: 0,
+                factor: 1,
+                phys: None,
+                buffer_fixed: false,
+                mirror: Mirror {
+                    volume_db: 0.0,
+                    tone: veliq_core::tone::TONE_FLAT,
+                    gain_db: 0.0,
+                    raw_gain_db: 0.0,
+                    limiter_on: true,
+                    ceiling: -0.3,
+                    ab: AbMode::Processed,
+                    visible: true,
+                    fft_size: 4096,
+                    eq: veliq_core::eq::EQ_FLAT,
+                    crossfeed: 0,
+                },
+                source: None,
+                playing: None,
+                error: None,
+                garbage_tx,
+            };
+            c.run(ctl_rx);
+        })
+        .expect("spawn output thread");
+    ctl_tx
+}
+
+impl Control {
+    fn run(&mut self, rx: Receiver<Ctl>) {
+        loop {
+            // Also look at the device list once a second: CoreAudio does not always notify while
+            // this process holds a device exclusively (e.g. headphones plugged in meanwhile).
+            let msg = match rx.recv_timeout(std::time::Duration::from_secs(1)) {
+                Ok(m) => m,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.trace_io();
+                    self.retest_unstartable();
+                    if self.exclusive_due.is_some_and(|t| Instant::now() >= t)
+                        && self.stream.is_some()
+                    {
+                        self.exclusive_due = None;
+                        if self.exclusive_requested && !self.exclusive_held {
+                            platform::trace(format!(
+                                "“{}” has settled; taking exclusive access now",
+                                self.device_name
+                            ));
+                            self.route_changed(true);
+                        }
+                    }
+                    if self.stream.is_some() && Self::device_names() != self.known_devices {
+                        platform::trace("device list changed without a notification");
+                        self.route_changed(false);
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            match msg {
+                Ctl::Load { track, reply } => {
+                    let r = self.load(track);
+                    let _ = reply.send(r);
+                }
+                Ctl::Engine(cmd) => self.engine(cmd),
+                Ctl::SetOutput {
+                    device,
+                    exclusive,
+                    buffer_frames,
+                    upsample,
+                    reply,
+                } => {
+                    self.upsample = upsample;
+                    self.follow_default = device.is_none();
+                    self.pinned = None;
+                    if let Some(d) = device {
+                        self.device_name = d;
+                    }
+                    self.exclusive_requested = exclusive && platform::EXCLUSIVE_SUPPORTED;
+                    self.buffer_req = buffer_frames;
+                    let r = self.rebuild_keep_position().map(|_| self.info());
+                    let _ = reply.send(r);
+                }
+                Ctl::Info(reply) => {
+                    let _ = reply.send(self.info());
+                }
+                Ctl::RouteChanged => self.route_changed(false),
+                Ctl::StreamError(gen) => {
+                    platform::trace(format!(
+                        "stream error (stream #{gen}, current #{})",
+                        self.stream_gen
+                    ));
+                    if gen == self.stream_gen && self.stream.is_some() {
+                        let now = std::time::Instant::now();
+                        self.recent_errors
+                            .retain(|t| now.duration_since(*t).as_secs_f64() < 5.0);
+                        self.recent_errors.push(now);
+                        if self.recent_errors.len() > 6 {
+                            self.error = Some(format!(
+                                "“{}” keeps failing; choose another output or reconnect it",
+                                self.device_name
+                            ));
+                            self.emit_route(true);
+                        } else {
+                            // The stream died (CoreAudio resets a device when exclusive access changes): reopen it.
+                            self.route_changed(true);
+                        }
+                    }
+                }
+                Ctl::HwVolume(db) => {
+                    let ok = platform::set_hw_volume(&self.device_name, db);
+                    let now = platform::hw_volume(&self.device_name);
+                    platform::trace(format!(
+                        "device volume → {db:?} dB on “{}”: set {ok}, reads back {:?}",
+                        self.device_name,
+                        now.map(|v| (v.db * 10.0).round() / 10.0)
+                    ));
+                    if !ok {
+                        platform::trace(platform::probe(&self.device_name));
+                    }
+                }
+                Ctl::Shutdown => break,
+            }
+        }
+        self.release();
+    }
+
+    /// Is the output callback running, and is it writing sound? (Traced after each start, and
+    /// whenever the callback stops.)
+    fn trace_io(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(st) = &self.io_stats else { return };
+        if self.stream.is_none() {
+            return;
+        }
+        let calls = st.calls.load(Relaxed);
+        let peak = f32::from_bits(st.peak.swap(0, Relaxed));
+        let layout = st.layout.load(Relaxed);
+        let delta = calls - self.io_last_calls;
+        self.io_last_calls = calls;
+        let playing = self
+            .telemetry
+            .lock()
+            .map(|t| (t.playing, t.position))
+            .unwrap_or((false, 0));
+        if self.io_traces_left > 0 || delta == 0 {
+            if self.io_traces_left > 0 {
+                self.io_traces_left -= 1;
+            }
+            platform::trace(format!(
+                "output callback on “{}”: {delta} calls in the last second, peak {:.1} dBFS, {} buffer(s) × {} ch × {} frames · engine playing {} at sample {}",
+                self.device_name,
+                if peak > 0.0 { 20.0 * peak.log10() } else { -999.0 },
+                layout >> 48,
+                (layout >> 32) & 0xffff,
+                layout & 0xffff_ffff,
+                playing.0,
+                playing.1
+            ));
+        }
+    }
+
+    fn device_names() -> Vec<String> {
+        if cfg!(target_os = "macos") {
+            return platform::list_output_devices()
+                .into_iter()
+                .map(|d| d.name)
+                .collect();
+        }
+        cpal::default_host()
+            .output_devices()
+            .map(|it| it.filter_map(|d| d.name().ok()).collect())
+            .unwrap_or_default()
+    }
+
+    fn route_changed(&mut self, force_rebuild: bool) {
+        platform::watch_devices();
+        let before = self.device_name.clone();
+        // A device was just connected (headphones plugged back in, a DAC switched on): in
+        // "System default" mode follow macOS to it instead of staying pinned where we were.
+        let names = Self::device_names();
+        let now_t = Instant::now();
+        for n in &names {
+            if !self.known_devices.is_empty() && !self.known_devices.contains(n) {
+                self.first_seen.insert(n.clone(), now_t);
+            }
+        }
+        self.first_seen.retain(|n, _| names.contains(n));
+        if names != self.known_devices {
+            let list: Vec<String> = platform::list_output_devices()
+                .into_iter()
+                .map(|d| {
+                    format!(
+                        "{} [{}{}{}]",
+                        d.name,
+                        d.transport,
+                        if d.is_default { ", default" } else { "" },
+                        if d.hog_pid >= 0 { ", held" } else { "" }
+                    )
+                })
+                .collect();
+            platform::trace(format!("outputs now: {}", list.join(" · ")));
+        }
+        if !self.known_devices.is_empty() {
+            let added: Vec<String> = names
+                .iter()
+                .filter(|n| !self.known_devices.contains(n))
+                .cloned()
+                .collect();
+            if !added.is_empty() {
+                // Go straight to the new physical output (macOS's default may briefly point
+                // at a virtual device while VELIQ holds the old one).
+                let physical = platform::list_output_devices()
+                    .into_iter()
+                    .find(|d| {
+                        added.contains(&d.name)
+                            && !matches!(d.transport.as_str(), "virtual" | "aggregate")
+                    })
+                    .map(|d| d.name);
+                platform::trace(format!(
+                    "device connected: {added:?}; switching to {physical:?}"
+                ));
+                // Plugging something in is a choice: play there, and drop any device fixed in Settings.
+                // A freshly connected device gets a fresh chance even if its predecessor would not start.
+                self.unstartable = None;
+                if physical.is_some() {
+                    self.follow_default = true;
+                    self.pinned = physical;
+                }
+            }
+        }
+        self.known_devices = names;
+        // A chosen or pinned device that was unplugged: go back to the system default.
+        if let Some(want) = self.wanted_name() {
+            if !Self::device_exists(&want) {
+                self.pinned = None;
+                self.follow_default = true;
+            }
+        }
+        let now = self.resolve().map(|t| t.name);
+        if self.stream.is_some() && (force_rebuild || now.as_deref() != Some(before.as_str())) {
+            platform::trace(format!(
+                "rebuild ({}) on “{}”",
+                if force_rebuild {
+                    "stream error"
+                } else {
+                    "route change"
+                },
+                now.as_deref().unwrap_or("none")
+            ));
+            if let Err(e) = self.rebuild_keep_position() {
+                platform::trace(format!("rebuild failed: {e}"));
+                self.error = Some(e);
+            }
+        }
+        self.emit_route(false);
+    }
+
+    /// Tell the UI about the output, skipping reports identical to the last one.
+    fn emit_route(&mut self, always: bool) {
+        let info = self.info();
+        let key = format!(
+            "{}|{}|{}|{:?}|{:?}|{}",
+            info.device_name,
+            info.exclusive_held,
+            info.stream_rate,
+            info.hw_volume.map(|v| ((v.db * 10.0).round(), v.muted)),
+            info.error,
+            info.devices
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        if always || key != self.last_route {
+            self.last_route = key;
+            (self.on_route)(info);
+        }
+    }
+
+    fn engine(&mut self, cmd: EngineCmd) {
+        let m = &mut self.mirror;
+        match &cmd {
+            EngineCmd::Volume { db } => m.volume_db = *db,
+            EngineCmd::Tone {
+                bass_db,
+                treble_db,
+                balance,
+            } => {
+                m.tone = ToneSettings {
+                    bass_db: *bass_db,
+                    treble_db: *treble_db,
+                    balance: *balance,
+                }
+            }
+            EngineCmd::Gain { db } => m.gain_db = *db,
+            EngineCmd::RawGain { db } => m.raw_gain_db = *db,
+            EngineCmd::Limiter {
+                enabled,
+                ceiling_dbtp,
+            } => {
+                m.limiter_on = *enabled;
+                m.ceiling = *ceiling_dbtp;
+            }
+            EngineCmd::Ab { mode } => {
+                m.ab = if mode == "raw" {
+                    AbMode::Raw
+                } else {
+                    AbMode::Processed
+                }
+            }
+            EngineCmd::Visible { visible } => m.visible = *visible,
+            EngineCmd::Crossfeed { level } => m.crossfeed = *level,
+            EngineCmd::Eq { bands, preamp_db } => {
+                let s = eq_settings(bands, *preamp_db);
+                m.eq = s;
+                self.send(Cmd::Eq(s));
+                return;
+            }
+            EngineCmd::FftSize { size } => {
+                if size.is_power_of_two() && (512..=16384).contains(size) {
+                    m.fft_size = *size;
+                    if self.stream_rate > 0 {
+                        // Allocate here, swap on the audio thread.
+                        let a = veliq_core::spectrum::SpectrumAnalyzer::new(*size, *size / 4);
+                        self.send(Cmd::Analyzer(Some(a)));
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        // Seeks arrive in the file's sample frames; convert if the device runs at another rate.
+        let cmd = match cmd {
+            EngineCmd::Seek { sample } => EngineCmd::Seek {
+                sample: self.to_play_rate(sample),
+            },
+            EngineCmd::Loop { a, b, enabled } => EngineCmd::Loop {
+                a: self.to_play_rate(a),
+                b: self.to_play_rate(b),
+                enabled,
+            },
+            c => c,
+        };
+        self.send(Cmd::Engine(cmd));
+    }
+
+    fn to_play_rate(&self, sample: usize) -> usize {
+        match (&self.source, &self.playing) {
+            (Some(s), Some(p)) if s.sample_rate != p.sample_rate => {
+                (sample as f64 * p.sample_rate as f64 / s.sample_rate as f64).round() as usize
+            }
+            _ => sample,
+        }
+    }
+
+    fn send(&self, cmd: Cmd) {
+        if let Some(tx) = &self.audio_tx {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    /// The device VELIQ should be on regardless of the system default, if any.
+    fn wanted_name(&self) -> Option<String> {
+        if !self.follow_default {
+            Some(self.device_name.clone())
+        } else {
+            self.pinned.clone()
+        }
+    }
+
+    fn device_exists(name: &str) -> bool {
+        if cfg!(target_os = "macos") {
+            // Ask CoreAudio: cpal hides devices held exclusively.
+            return platform::device_present(name);
+        }
+        cpal::default_host()
+            .output_devices()
+            .map(|mut it| it.any(|d| d.name().ok().as_deref() == Some(name)))
+            .unwrap_or(false)
+    }
+
+    /// The output "System default" mode should use: macOS's default, except that plugged-in
+    /// headphones win over the built-in speakers (as macOS itself does when they are plugged in).
+    fn preferred_default() -> Option<String> {
+        let devs = platform::list_output_devices();
+        let physical = |d: &&DeviceInfo| !matches!(d.transport.as_str(), "virtual" | "aggregate");
+        let def = devs.iter().find(|d| d.is_default);
+        // A physical default other than the built-in speakers (a DAC, HDMI, headphones) wins.
+        if let Some(d) = def.filter(physical) {
+            if !(d.transport == "builtin" && !d.headphones) {
+                return Some(d.name.clone());
+            }
+        }
+        // Plugged-in headphones beat the built-in speakers, as macOS itself does on plug-in.
+        if let Some(jack) = devs.iter().find(|d| d.headphones) {
+            return Some(jack.name.clone());
+        }
+        // Never a virtual device (recorders, loopbacks) unless chosen in Settings: macOS can leave
+        // the default on one after another app held the real output.
+        def.filter(physical)
+            .or_else(|| devs.iter().find(physical))
+            .or(def)
+            .map(|d| d.name.clone())
+    }
+
+    /// cpal device lookup (non-macOS): the cached device, else by name, else the default.
+    fn target_device(&self) -> Option<cpal::Device> {
+        let host = cpal::default_host();
+        if let Some(name) = self.wanted_name() {
+            if name == self.device_name {
+                if let Some(d) = &self.current_device {
+                    return Some(d.clone());
+                }
+            }
+            if let Ok(mut it) = host.output_devices() {
+                if let Some(d) = it.find(|d| d.name().ok().as_deref() == Some(name.as_str())) {
+                    return Some(d);
+                }
+            }
+        }
+        host.default_output_device()
+    }
+
+    /// The output to play on. On macOS this is resolved by CoreAudio name and opened directly
+    /// (cpal misses some devices there and its default-output streams follow the system default).
+    fn resolve(&self) -> Option<Target> {
+        if cfg!(target_os = "macos") {
+            let mut name = self
+                .wanted_name()
+                .filter(|n| platform::device_present(n))
+                .or_else(Self::preferred_default)
+                .or_else(platform::default_output_name)?;
+            if let Some((bad, _)) = &self.unstartable {
+                if &name == bad {
+                    // Play on another real output meanwhile (the built-in speakers first).
+                    let devs = platform::list_output_devices();
+                    let mut alts: Vec<&DeviceInfo> = devs
+                        .iter()
+                        .filter(|d| {
+                            &d.name != bad
+                                && !matches!(d.transport.as_str(), "virtual" | "aggregate")
+                        })
+                        .collect();
+                    alts.sort_by_key(|d| d.transport != "builtin");
+                    if let Some(d) = alts.first() {
+                        name = d.name.clone();
+                    }
+                }
+            }
+            return Some(Target { name, cpal: None });
+        }
+        let d = self.target_device()?;
+        Some(Target {
+            name: d.name().unwrap_or_else(|_| "Output".into()),
+            cpal: Some(d),
+        })
+    }
+
+    /// Sample-rate ranges the device can run at (CoreAudio on macOS, which also works while the
+    /// device is held exclusively; cpal elsewhere).
+    fn rate_ranges(t: &Target) -> Vec<(u32, u32)> {
+        let mac: Vec<(u32, u32)> = platform::device_rates(&t.name)
+            .into_iter()
+            .map(|(lo, hi)| (lo.round() as u32, hi.round() as u32))
+            .collect();
+        if !mac.is_empty() {
+            return mac;
+        }
+        let Some(device) = &t.cpal else {
+            return Vec::new();
+        };
+        device
+            .supported_output_configs()
+            .map(|it| {
+                it.map(|c| (c.min_sample_rate().0, c.max_sample_rate().0))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// (engine rate, upsampling factor) for a track: the engine runs at the track's own rate when
+    /// the device supports it, and the output is upsampled by the largest integer factor whose
+    /// rate the device runs (up to 384 kHz). A rate the device cannot run is converted once.
+    fn plan(&self, t: &Target, rate: u32) -> (u32, u32) {
+        let ranges = Self::rate_ranges(t);
+        let supports = |r: u32| ranges.iter().any(|&(lo, hi)| r >= lo && r <= hi);
+        let engine = if ranges.is_empty() || supports(rate) {
+            rate
+        } else if let Some(r) = [2, 4].iter().map(|m| rate * m).find(|&r| supports(r)) {
+            r
+        } else if let Some(r) = [2, 4]
+            .iter()
+            .filter(|&&d| rate % d == 0)
+            .map(|d| rate / d)
+            .find(|&r| supports(r))
+        {
+            r
+        } else {
+            ranges
+                .iter()
+                .map(|&(_, hi)| hi.min(192_000))
+                .max()
+                .unwrap_or(rate)
+        };
+        let factor = if self.upsample {
+            [8u32, 4, 2]
+                .into_iter()
+                .find(|&l| engine * l <= 384_000 && supports(engine * l))
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        (engine, factor)
+    }
+
+    fn load(&mut self, track: Arc<Track>) -> Result<LoadInfo, String> {
+        let target = self.resolve().ok_or("no audio output device")?;
+        let (rate, factor) = self.plan(&target, track.sample_rate);
+        let playing = if rate == track.sample_rate {
+            track.clone()
+        } else {
+            Arc::new(convert(&track, rate))
+        };
+        self.source = Some(track);
+        self.playing = Some(playing.clone());
+        if self.stream.is_none() || self.engine_rate != rate || self.factor != factor {
+            self.engine_rate = rate;
+            self.factor = factor;
+            self.build_with_fallback(rate, factor)?;
+        }
+        self.send(Cmd::Load(playing));
+        Ok(LoadInfo {
+            output: self.info(),
+        })
+    }
+
+    fn rebuild_keep_position(&mut self) -> Result<(), String> {
+        let (pos, was_playing) = self
+            .telemetry
+            .lock()
+            .map(|t| (t.position, t.playing))
+            .unwrap_or((0, false));
+        let Some(src) = self.source.clone() else {
+            // Nothing loaded yet: just (re)open the device at its current/default rate.
+            let rate = if self.stream_rate > 0 {
+                self.stream_rate
+            } else {
+                44_100
+            };
+            self.factor = 1;
+            self.engine_rate = rate;
+            return self.build(rate);
+        };
+        let old_rate = self
+            .playing
+            .as_ref()
+            .map_or(src.sample_rate, |p| p.sample_rate);
+        let target = self.resolve().ok_or("no audio output device")?;
+        let (rate, factor) = self.plan(&target, src.sample_rate);
+        let playing = if rate == src.sample_rate {
+            src.clone()
+        } else {
+            Arc::new(convert(&src, rate))
+        };
+        self.playing = Some(playing.clone());
+        self.engine_rate = rate;
+        self.factor = factor;
+        self.build_with_fallback(rate, factor)?;
+        self.send(Cmd::Load(playing));
+        let pos = (pos as f64 * rate as f64 / old_rate as f64).round() as usize;
+        self.send(Cmd::Engine(EngineCmd::Seek { sample: pos }));
+        if was_playing {
+            self.send(Cmd::Engine(EngineCmd::Play));
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        self.release_stream(false);
+    }
+
+    /// Close the stream; give exclusive access back unless `keep_hog` (reopening the same device).
+    fn release_stream(&mut self, keep_hog: bool) {
+        // Dropping the stream stops it (cpal and the HAL stream both stop synchronously).
+        drop(self.stream.take());
+        self.audio_tx = None;
+        if self.exclusive_held && !keep_hog {
+            let _ = platform::set_exclusive(&self.device_name, false);
+            if let Some(id) = self.held_id.take() {
+                if platform::release_hog_id(id) {
+                    platform::trace(format!("exclusive access released by ID {id}"));
+                }
+            }
+            self.exclusive_held = false;
+            // Give the user's system default back (macOS moved it off the held device).
+            if let Some(prev) = self.default_before_hog.take() {
+                if platform::device_present(&prev) {
+                    let ok = platform::set_default_output(&prev);
+                    platform::trace(format!("system default restored to “{prev}”: {ok}"));
+                }
+            }
+        }
+    }
+
+    /// Open at the upsampled rate; if the device will not start there, play at the file's own rate.
+    fn build_with_fallback(&mut self, rate: u32, factor: u32) -> Result<(), String> {
+        let first = match self.build(rate * factor) {
+            Err(e) if factor > 1 => {
+                platform::trace(format!(
+                    "{e}; playing at {rate} Hz without upsampling instead"
+                ));
+                self.factor = 1;
+                self.build(rate)
+            }
+            r => r,
+        };
+        match first {
+            Err(e) if cfg!(target_os = "macos") && self.unstartable.is_none() => {
+                // macOS will not start this device at all: play on another output meanwhile and
+                // keep re-testing it in the background.
+                platform::trace(format!(
+                    "{e}; playing on another output until “{}” starts again",
+                    self.device_name
+                ));
+                self.unstartable = Some((self.device_name.clone(), Instant::now()));
+                let r = self.build(rate);
+                if r.is_ok() {
+                    self.error = Some(format!(
+                        "macOS would not start “{}”; playing on “{}” and retrying",
+                        self.unstartable.as_ref().map_or("", |u| u.0.as_str()),
+                        self.device_name
+                    ));
+                }
+                r
+            }
+            r => r,
+        }
+    }
+
+    /// Every couple of seconds, check (without touching what is playing) whether the device macOS
+    /// refused can start now; if so, move back to it.
+    fn retest_unstartable(&mut self) {
+        let Some((name, since)) = self.unstartable.clone() else {
+            return;
+        };
+        if since.elapsed().as_secs_f64() < 2.0 {
+            return;
+        }
+        if !platform::device_present(&name) {
+            self.unstartable = None;
+            return;
+        }
+        let rate = platform::nominal_rate(&name).unwrap_or(44_100.0);
+        if platform::can_start(&name, rate) {
+            platform::trace(format!("“{name}” starts again; moving back to it"));
+            self.unstartable = None;
+            self.error = None;
+            self.route_changed(true);
+        } else {
+            self.unstartable = Some((name, Instant::now()));
+        }
+    }
+
+    fn build(&mut self, rate: u32) -> Result<(), String> {
+        let target = self.resolve().ok_or("no audio output device")?;
+        let name = target.name.clone();
+        // Re-taking exclusive access makes CoreAudio reset the device (which kills the stream
+        // again), so keep it while reopening the same device.
+        let keep_hog = self.exclusive_held && self.exclusive_requested && name == self.device_name;
+        self.release_stream(keep_hog);
+        self.error = None;
+        self.device_name = name;
+        self.current_device = target.cpal.clone();
+        self.known_devices = Self::device_names();
+        platform::trace(format!(
+            "outputs at open: {}",
+            platform::list_output_devices()
+                .iter()
+                .map(|d| format!(
+                    "{} [{}{}{}{}]",
+                    d.name,
+                    d.transport,
+                    if d.headphones { ", jack" } else { "" },
+                    if d.is_default { ", default" } else { "" },
+                    if d.hog_pid >= 0 { ", held" } else { "" }
+                ))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ));
+        self.stream_gen += 1;
+        platform::trace(format!(
+            "open #{} “{}” at {rate} Hz, exclusive requested {} (kept {keep_hog}) · chosen in Settings: {:?} · pinned {:?} · preferred default {:?}",
+            self.stream_gen,
+            self.device_name,
+            self.exclusive_requested,
+            (!self.follow_default).then_some(&self.device_name),
+            self.pinned,
+            Self::preferred_default()
+        ));
+        let builtin_speakers = platform::list_output_devices()
+            .iter()
+            .any(|d| d.name == self.device_name && d.transport == "builtin" && !d.headphones);
+        if self.exclusive_requested && !keep_hog && builtin_speakers {
+            // The speakers share the built-in audio chip with the headphone jack; holding them
+            // exclusively while headphones are plugged in leaves the new headphone device unable
+            // to start. They play shared.
+            platform::trace("built-in speakers: playing shared (exclusive is for headphones and external devices)");
+        }
+        const SETTLE_SECS: f64 = 4.0;
+        let age = self
+            .first_seen
+            .get(&self.device_name)
+            .map(|t| t.elapsed().as_secs_f64());
+        let fresh = age.is_some_and(|a| a < SETTLE_SECS);
+        if self.exclusive_requested && !keep_hog && !builtin_speakers && fresh {
+            let wait = SETTLE_SECS - age.unwrap_or(0.0);
+            platform::trace(format!(
+                "“{}” appeared {:.1} s ago: playing shared now, exclusive in {wait:.1} s",
+                self.device_name,
+                age.unwrap_or(0.0)
+            ));
+            self.exclusive_due = Some(Instant::now() + std::time::Duration::from_secs_f64(wait));
+        }
+        if self.exclusive_requested && !keep_hog && !builtin_speakers && !fresh {
+            if self.default_before_hog.is_none() {
+                self.default_before_hog = platform::list_output_devices()
+                    .into_iter()
+                    .find(|d| d.is_default)
+                    .map(|d| d.name);
+            }
+            match platform::set_exclusive(&self.device_name, true) {
+                Ok(held) => {
+                    self.exclusive_held = held;
+                    self.held_id = if held {
+                        platform::device_id(&self.device_name)
+                    } else {
+                        None
+                    };
+                    platform::trace(format!("exclusive held: {held}"));
+                    if held && self.follow_default {
+                        self.pinned = Some(self.device_name.clone());
+                        // macOS moves the system default to another output while VELIQ holds
+                        // this one; the pin keeps VELIQ on this device instead of following it.
+                    }
+                }
+                Err(e) => {
+                    platform::trace(format!("exclusive failed: {e}"));
+                    self.error = Some(e);
+                }
+            }
+        }
+        let actual = platform::set_nominal_rate(&self.device_name, rate as f64);
+        self.phys = platform::best_physical_format(&self.device_name, rate as f64);
+        platform::trace(format!(
+            "engine {} Hz × {} = stream {rate} Hz · hardware format {:?}",
+            self.engine_rate, self.factor, self.phys
+        ));
+        platform::trace(format!(
+            "device rate {actual:?} · {}",
+            platform::probe(&self.device_name)
+        ));
+
+        // About 23 ms at the stream rate (1024 frames at 44.1/48 kHz, 2048 at 88.2/96 kHz):
+        // ample for the real-time thread, short enough that controls feel immediate.
+        self.buffer_frames = if self.buffer_req == 0 {
+            ((rate as f64 * 0.023).round() as u32)
+                .next_power_of_two()
+                .clamp(256, 8192)
+        } else {
+            self.buffer_req.clamp(64, 8192)
+        };
+        let audio_tx = if cfg!(target_os = "macos") {
+            let (render, audio_tx) = self.make_renderer(rate as f64);
+            let started = platform::HalStream::start(
+                &self.device_name,
+                rate as f64,
+                self.buffer_frames,
+                render,
+            );
+            let (hal, fixed, audio_tx) = match started {
+                Ok((hal, fixed)) => (hal, fixed, audio_tx),
+                Err(e) if self.exclusive_held => {
+                    // Find out whether exclusive access is what blocks it, and play anyway.
+                    platform::trace(format!("{e}; retrying without exclusive access"));
+                    let _ = platform::set_exclusive(&self.device_name, false);
+                    self.exclusive_held = false;
+                    let (render, audio_tx) = self.make_renderer(rate as f64);
+                    let (hal, fixed) = platform::HalStream::start(
+                        &self.device_name,
+                        rate as f64,
+                        self.buffer_frames,
+                        render,
+                    )
+                    .map_err(|e2| {
+                        format!("could not open “{}” at {rate} Hz: {e2}", self.device_name)
+                    })?;
+                    platform::trace("started without exclusive access");
+                    self.error = Some(format!(
+                        "Exclusive access to “{}” failed ({e}); playing shared",
+                        self.device_name
+                    ));
+                    (hal, fixed, audio_tx)
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "could not open “{}” at {rate} Hz: {e}",
+                        self.device_name
+                    ))
+                }
+            };
+            self.buffer_fixed = fixed;
+            self.io_stats = Some(hal.stats());
+            self.io_last_calls = 0;
+            self.io_traces_left = 4;
+            self.stream = Some(Box::new(hal));
+            audio_tx
+        } else {
+            let device = target.cpal.clone().ok_or("no audio output device")?;
+            let fixed = cpal::StreamConfig {
+                channels: 2,
+                sample_rate: cpal::SampleRate(rate),
+                buffer_size: cpal::BufferSize::Fixed(self.buffer_frames),
+            };
+            let (stream, audio_tx) = match self.open(&device, &fixed) {
+                Ok(ok) => {
+                    self.buffer_fixed = true;
+                    ok
+                }
+                Err(first) => {
+                    // The device refused that buffer size: fall back to its default.
+                    self.buffer_fixed = false;
+                    let flexible = cpal::StreamConfig {
+                        buffer_size: cpal::BufferSize::Default,
+                        ..fixed
+                    };
+                    self.open(&device, &flexible).map_err(|e| {
+                        format!(
+                            "could not open “{}” at {rate} Hz: {e} (with a fixed buffer: {first})",
+                            self.device_name
+                        )
+                    })?
+                }
+            };
+            stream
+                .play()
+                .map_err(|e| format!("could not start output: {e}"))?;
+            self.stream = Some(Box::new(stream));
+            audio_tx
+        };
+        self.audio_tx = Some(audio_tx);
+        self.stream_rate = rate;
+        if let Ok(mut t) = self.telemetry.lock() {
+            t.latency = None;
+        }
+        Ok(())
+    }
+
+    fn make_engine(&self, rate: f64) -> Engine {
+        let mut cfg = EngineConfig::defaults(rate);
+        cfg.fft_size = self.mirror.fft_size;
+        cfg.limiter_enabled = self.mirror.limiter_on;
+        cfg.ceiling_dbtp = self.mirror.ceiling;
+        let mut e = Engine::new(cfg);
+        let m = &self.mirror;
+        e.set_volume_db(m.volume_db);
+        e.set_tone(m.tone);
+        e.set_eq(&m.eq);
+        e.set_crossfeed(CrossfeedLevel::from_index(m.crossfeed));
+        e.set_gain_db(m.gain_db);
+        e.set_raw_gain_db(m.raw_gain_db);
+        e.set_ab(m.ab);
+        e.set_visuals_active(m.visible);
+        e.snap();
+        e
+    }
+
+    /// A render function owning a fresh engine: fills interleaved stereo f32 at `rate`
+    /// (the engine runs at rate / upsampling factor). Returns it and its command channel.
+    fn make_renderer(&self, rate: f64) -> (Box<dyn FnMut(&mut [f32]) + Send>, Sender<Cmd>) {
+        let l = self.factor.max(1) as usize;
+        let mut engine = self.make_engine(rate / l as f64);
+        // Engine blocks of BLOCK frames, each upsampled to BLOCK·l output frames.
+        const BLOCK: usize = 256;
+        let mut ups = [
+            StreamUpsampler::new(l, BLOCK),
+            StreamUpsampler::new(l, BLOCK),
+        ];
+        let mut ul = vec![0f32; BLOCK * l];
+        let mut ur = vec![0f32; BLOCK * l];
+        let (mut fifo_len, mut fifo_pos) = (0usize, 0usize);
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        let mut sink = CallbackSink::new(self.telemetry.clone());
+        let garbage = self.garbage_tx.clone();
+        // Scratch blocks allocated up front: the callback itself never allocates.
+        let mut left = vec![0f32; BLOCK];
+        let mut right = vec![0f32; BLOCK];
+        let render = move |out: &mut [f32]| {
+            let t0 = Instant::now();
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    Cmd::Load(t) => engine.load(t),
+                    Cmd::Analyzer(a) => {
+                        let _old = engine.set_analyzer(a); // small, rare
+                    }
+                    Cmd::Engine(c) => apply(&mut engine, c),
+                    Cmd::Eq(s) => engine.set_eq(&s),
+                }
+            }
+            let frames_total = out.len() / 2;
+            let mut done = 0;
+            while done < frames_total {
+                if fifo_pos == fifo_len {
+                    let n = if l == 1 {
+                        (frames_total - done).min(BLOCK)
+                    } else {
+                        BLOCK
+                    };
+                    engine.render(&mut left[..n], &mut right[..n], &mut sink);
+                    if l == 1 {
+                        ul[..n].copy_from_slice(&left[..n]);
+                        ur[..n].copy_from_slice(&right[..n]);
+                    } else {
+                        ups[0].process(&left[..n], &mut ul[..n * l]);
+                        ups[1].process(&right[..n], &mut ur[..n * l]);
+                    }
+                    fifo_len = n * l;
+                    fifo_pos = 0;
+                }
+                let take = (fifo_len - fifo_pos).min(frames_total - done);
+                for i in 0..take {
+                    out[2 * (done + i)] = ul[fifo_pos + i];
+                    out[2 * (done + i) + 1] = ur[fifo_pos + i];
+                }
+                fifo_pos += take;
+                done += take;
+            }
+            if let Some(t) = engine.take_retired() {
+                let _ = garbage.send(t);
+            }
+            let budget = frames_total as f64 / rate;
+            sink.note_callback_time((t0.elapsed().as_secs_f64() / budget.max(1e-9)) as f32);
+            sink.flush();
+        };
+        (Box::new(render), tx)
+    }
+
+    /// cpal stream (non-macOS) around a fresh renderer.
+    fn open(
+        &self,
+        device: &cpal::Device,
+        config: &cpal::StreamConfig,
+    ) -> Result<(cpal::Stream, Sender<Cmd>), String> {
+        let (mut render, tx) = self.make_renderer(config.sample_rate.0 as f64);
+        let err_tx = self.ctl_tx.clone();
+        let gen = self.stream_gen;
+        let data = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| render(out);
+        let err = move |e: cpal::StreamError| {
+            eprintln!("VELIQ output error: {e}");
+            let _ = err_tx.send(Ctl::StreamError(gen));
+        };
+        let stream = device
+            .build_output_stream(config, data, err, None)
+            .map_err(|e| e.to_string())?;
+        Ok((stream, tx))
+    }
+
+    fn info(&self) -> OutputInfo {
+        let devices = if cfg!(target_os = "macos") {
+            platform::list_output_devices()
+        } else {
+            let host = cpal::default_host();
+            let default = host.default_output_device().and_then(|d| d.name().ok());
+            host.output_devices()
+                .map(|it| {
+                    it.filter_map(|d| d.name().ok())
+                        .map(|name| DeviceInfo {
+                            is_default: Some(&name) == default.as_ref(),
+                            name,
+                            transport: "other".into(),
+                            headphones: false,
+                            nominal_rate: 0.0,
+                            rates: Vec::new(),
+                            hog_pid: -1,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        OutputInfo {
+            platform: std::env::consts::OS,
+            device_name: self.device_name.clone(),
+            follow_default: self.follow_default,
+            exclusive_supported: platform::EXCLUSIVE_SUPPORTED,
+            exclusive_requested: self.exclusive_requested,
+            exclusive_held: self.exclusive_held,
+            stream_rate: self.stream_rate,
+            device_rate: platform::nominal_rate(&self.device_name).unwrap_or(0.0),
+            buffer_frames: self.buffer_frames,
+            buffer_fixed: self.buffer_fixed,
+            source_rate: self.source.as_ref().map_or(0, |s| s.sample_rate),
+            converted: matches!((&self.source, &self.playing), (Some(s), Some(p)) if s.sample_rate != p.sample_rate),
+            upsample: self.upsample,
+            engine_rate: if self.engine_rate > 0 {
+                self.engine_rate
+            } else {
+                self.stream_rate
+            },
+            upsample_factor: self.factor.max(1),
+            device_bits: self.phys.map_or(0, |f| f.bits),
+            device_float: self.phys.is_some_and(|f| f.float),
+            upsampled: self.factor > 1,
+            error: self.error.clone(),
+            devices,
+            hw_volume: platform::hw_volume(&self.device_name),
+        }
+    }
+}
+
+fn apply(engine: &mut Engine, c: EngineCmd) {
+    match c {
+        EngineCmd::Play => engine.play(),
+        EngineCmd::Pause => engine.pause(),
+        EngineCmd::Seek { sample } => engine.seek(sample),
+        EngineCmd::Loop { a, b, enabled } => engine.set_loop(a, b, enabled),
+        EngineCmd::Ab { mode } => engine.set_ab(if mode == "raw" {
+            AbMode::Raw
+        } else {
+            AbMode::Processed
+        }),
+        EngineCmd::Volume { db } => engine.set_volume_db(db),
+        EngineCmd::Tone {
+            bass_db,
+            treble_db,
+            balance,
+        } => engine.set_tone(ToneSettings {
+            bass_db,
+            treble_db,
+            balance,
+        }),
+        EngineCmd::Gain { db } => engine.set_gain_db(db),
+        EngineCmd::RawGain { db } => engine.set_raw_gain_db(db),
+        EngineCmd::Limiter {
+            enabled,
+            ceiling_dbtp,
+        } => engine.set_limiter(enabled, ceiling_dbtp),
+        EngineCmd::Visible { visible } => engine.set_visuals_active(visible),
+        EngineCmd::Crossfeed { level } => engine.set_crossfeed(CrossfeedLevel::from_index(level)),
+        EngineCmd::FftSize { .. } | EngineCmd::Eq { .. } => {}
+    }
+}
+
+/// Offline conversion to the device rate (channels in parallel).
+fn convert(t: &Track, rate: u32) -> Track {
+    let channels = std::thread::scope(|s| {
+        let handles: Vec<_> = t
+            .channels
+            .iter()
+            .map(|ch| s.spawn(move || resample(ch, t.sample_rate, rate)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    Track {
+        channels,
+        sample_rate: rate,
+    }
+}
+
+/// An output device to open: its name, and the cpal handle where cpal is used (not macOS).
+struct Target {
+    name: String,
+    cpal: Option<cpal::Device>,
+}

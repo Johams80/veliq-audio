@@ -1,0 +1,250 @@
+use std::sync::Arc;
+use veliq_core::tone::ToneSettings;
+use veliq_core::{AbMode, Engine, EngineConfig, Sink, Track, METER_STRIDE};
+
+const SR: f64 = 44100.0;
+const B: usize = 128;
+
+#[derive(Default)]
+struct Rec {
+    ended: usize,
+    latencies: Vec<usize>,
+    columns: usize,
+    min_gain: f32,
+}
+impl Sink for Rec {
+    fn meter(&mut self, f: &[f32; METER_STRIDE]) {
+        if self.min_gain == 0.0 || f[6] < self.min_gain {
+            self.min_gain = f[6];
+        }
+    }
+    fn latency(&mut self, t: usize) {
+        self.latencies.push(t);
+    }
+    fn spectrum(&mut self, _c: &[f32]) {
+        self.columns += 1;
+    }
+    fn transport(&mut self, _p: usize, _pl: bool) {}
+    fn ended(&mut self) {
+        self.ended += 1;
+    }
+}
+
+fn cfg() -> EngineConfig {
+    let mut c = EngineConfig::defaults(SR);
+    c.analyze_spectrum = false;
+    c
+}
+
+fn track(l: Vec<f32>, r: Vec<f32>) -> Arc<Track> {
+    Arc::new(Track { channels: vec![l, r], sample_rate: SR as u32 })
+}
+
+fn render(e: &mut Engine, rec: &mut Rec, blocks: usize, mut each: impl FnMut(usize, &mut Engine)) -> (Vec<f32>, Vec<f32>) {
+    let (mut ol, mut or) = (Vec::new(), Vec::new());
+    let (mut bl, mut br) = ([0f32; B], [0f32; B]);
+    for b in 0..blocks {
+        each(b, e);
+        e.render(&mut bl, &mut br, rec);
+        ol.extend_from_slice(&bl);
+        or.extend_from_slice(&br);
+    }
+    (ol, or)
+}
+
+fn noise(n: usize, amp: f32, seed: u32) -> Vec<f32> {
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(1103515245).wrapping_add(12345);
+            amp * ((s >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0)
+        })
+        .collect()
+}
+
+#[test]
+fn bit_exact_at_unity_settings_with_limiter_on() {
+    let x = noise(SR as usize, 0.2, 7);
+    let mut e = Engine::new(cfg());
+    e.load(track(x.clone(), x.clone()));
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    let (l, r) = render(&mut e, &mut rec, 300, |_, _| {});
+    let lat = e.latency_samples();
+    assert!(lat > 0);
+    let from = (0.004 * SR).round() as usize + 2;
+    for i in from..l.len() - lat {
+        assert_eq!(l[i + lat], x[i], "L sample {i}");
+        assert_eq!(r[i + lat], x[i], "R sample {i}");
+    }
+}
+
+#[test]
+fn matches_the_web_engine_sample_for_sample() {
+    let read = |p: &str| -> Vec<f32> {
+        let b = std::fs::read(format!("{}/tests/fixtures/{p}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    };
+    let inp = read("parity_in.f32");
+    let want = read("parity_out_ts.f32");
+    let n = inp.len() / 2;
+    let l: Vec<f32> = (0..n).map(|i| inp[2 * i]).collect();
+    let r: Vec<f32> = (0..n).map(|i| inp[2 * i + 1]).collect();
+    let mut c = cfg();
+    c.ceiling_dbtp = -1.0;
+    let mut e = Engine::new(c);
+    e.load(track(l, r));
+    e.set_volume_db(-1.5);
+    e.set_tone(ToneSettings { bass_db: 4.0, treble_db: -2.0, balance: 0.1 });
+    e.set_gain_db(3.0);
+    e.set_raw_gain_db(3.0);
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    let (ol, or) = render(&mut e, &mut rec, n / B, |b, e| {
+        // The web fixture switches A/B right after rendering the block that starts at 4096.
+        if b * B == 4096 + B {
+            e.set_ab(AbMode::Raw);
+        }
+    });
+    let mut worst = 0f32;
+    for i in 0..n {
+        worst = worst.max((ol[i] - want[2 * i]).abs()).max((or[i] - want[2 * i + 1]).abs());
+    }
+    // Same algorithm in f64; only last-bit differences from libm (pow/sin/exp) may remain.
+    assert!(worst < 1e-6, "max difference vs web engine {worst}");
+}
+
+#[test]
+fn track_end_fades_out_and_reports_ended_once() {
+    let flat = vec![0.5f32; B * 40];
+    let mut e = Engine::new(cfg());
+    e.load(track(flat.clone(), flat));
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    let (l, _) = render(&mut e, &mut rec, 60, |_, _| {});
+    assert_eq!(rec.ended, 1);
+    assert!(!e.is_playing());
+    let declick = (0.004 * SR).round() as f32;
+    let max_step = l.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+    assert!(max_step < 0.5 / declick * 1.5, "step {max_step}");
+}
+
+#[test]
+fn loading_while_playing_ramps_out_then_swaps() {
+    let a = vec![0.5f32; SR as usize];
+    let b = vec![-0.5f32; SR as usize];
+    let mut e = Engine::new(cfg());
+    e.load(track(a.clone(), a));
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    let nb = track(b.clone(), b);
+    let (l, _) = render(&mut e, &mut rec, 120, |blk, e| {
+        if blk == 60 {
+            e.pause();
+            e.load(nb.clone());
+            e.play();
+        }
+    });
+    let declick = (0.004 * SR).round() as f32;
+    let max_step = l.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
+    assert!(max_step < 0.5 / declick * 1.5, "step {max_step}");
+    assert!(e.is_playing());
+    assert!((l[l.len() - 1] + 0.5).abs() < 1e-3);
+    assert!(e.take_retired().is_some(), "old track handed back for off-thread drop");
+}
+
+#[test]
+fn seek_during_swap_applies_to_the_new_track() {
+    let a = vec![0.5f32; SR as usize];
+    let mut e = Engine::new(cfg());
+    e.load(track(a.clone(), a.clone()));
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    render(&mut e, &mut rec, 10, |blk, e| {
+        if blk == 5 {
+            e.load(track(a.clone(), a.clone()));
+            e.seek(10000);
+            e.play();
+        }
+    });
+    assert!(e.position() > 10000 && e.position() < 10000 + 6 * B, "pos {}", e.position());
+}
+
+#[test]
+fn limiter_latency_only_while_on_and_switch_is_reported() {
+    let x = noise(SR as usize * 2, 0.3, 3);
+    let mut e = Engine::new(cfg());
+    let base = e.latency_samples();
+    assert!(base > 0);
+    e.load(track(x.clone(), x));
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    let (l, _) = render(&mut e, &mut rec, 400, |b, e| {
+        if b == 100 {
+            e.set_limiter(false, -1.0);
+        }
+        if b == 250 {
+            e.set_limiter(true, -1.0);
+        }
+    });
+    assert_eq!(rec.latencies, vec![0, base]);
+    assert_eq!(e.latency_samples(), base);
+    assert!(l.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn hot_signal_never_exceeds_the_ceiling_and_bass_is_not_modulated() {
+    // 45 Hz sine 3 dB over the ceiling: output peak <= ceiling, THD low (hold works).
+    let n = SR as usize * 3;
+    let x: Vec<f32> = (0..n).map(|i| (1.4 * (2.0 * std::f64::consts::PI * 45.0 * i as f64 / SR).sin()) as f32).collect();
+    let mut c = cfg();
+    c.ceiling_dbtp = -0.3;
+    let mut e = Engine::new(c);
+    e.load(track(x.clone(), x));
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    let (l, _) = render(&mut e, &mut rec, n / B, |_, _| {});
+    let peak = l[SR as usize..].iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!(20.0 * (peak as f64).log10() <= -0.3 + 0.05, "peak {peak}");
+    assert!(rec.min_gain < 0.9, "limiter engaged");
+    let amp = |f: f64| {
+        let (mut re, mut im, mut ws) = (0.0, 0.0, 0.0);
+        let a = SR as usize;
+        for i in 0..SR as usize {
+            let t = (a + i) as f64;
+            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / SR).cos();
+            re += l[a + i] as f64 * w * (2.0 * std::f64::consts::PI * f * t / SR).cos();
+            im -= l[a + i] as f64 * w * (2.0 * std::f64::consts::PI * f * t / SR).sin();
+            ws += w;
+        }
+        2.0 * (re * re + im * im).sqrt() / ws
+    };
+    let h: f64 = (2..=15).map(|k| amp(45.0 * k as f64).powi(2)).sum();
+    let thd = 20.0 * (h.sqrt() / amp(45.0)).log10();
+    assert!(thd < -65.0, "THD {thd}");
+}
+
+#[test]
+fn spectrum_columns_flow_when_visuals_are_on_and_stop_when_off() {
+    let x = noise(SR as usize, 0.3, 9);
+    let mut c = cfg();
+    c.analyze_spectrum = true;
+    let mut e = Engine::new(c);
+    e.load(track(x.clone(), x));
+    e.play();
+    let mut rec = Rec::default();
+    render(&mut e, &mut rec, 100, |_, _| {});
+    let on = rec.columns;
+    assert!(on > 5);
+    e.set_visuals_active(false);
+    render(&mut e, &mut rec, 100, |_, _| {});
+    assert_eq!(rec.columns, on);
+}
+

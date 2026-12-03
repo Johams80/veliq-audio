@@ -1,0 +1,11 @@
+[package]
+name = "veliq-core"
+version = "0.1.0"
+edition = "2021"
+description = "VELIQ playback engine core: pure Rust, std only (shared by the native app and its tests)"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+
+[dev-dependencies]

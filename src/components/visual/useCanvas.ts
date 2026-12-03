@@ -1,0 +1,56 @@
+import { useEffect, useRef } from 'react';
+
+export interface CanvasSurface {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  dpr: number;
+}
+
+/**
+ * Keeps a canvas' backing store matched to its CSS size × devicePixelRatio and
+ * hands the draw callback a context already scaled to CSS pixels.
+ */
+export function useCanvasSurface() {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const surface = useRef<CanvasSurface | null>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const resize = () => {
+      const dpr = Math.min(3, window.devicePixelRatio || 1);
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(1, Math.round(rect.width));
+      const h = Math.max(1, Math.round(rect.height));
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      surface.current = { ctx, width: w, height: h, dpr };
+    };
+    resize();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resize) : null;
+    ro?.observe(canvas);
+    return () => ro?.disconnect();
+  }, []);
+
+  return { canvasRef, surface };
+}
+
+/** Live theme colours for canvas drawing (re-read periodically, cheap). */
+export function themeColors() {
+  const cs = getComputedStyle(document.documentElement);
+  const v = (n: string, f: string) => cs.getPropertyValue(n).trim() || f;
+  return {
+    base: v('--bg-base', '#0A0B0E'),
+    elevated: v('--bg-elevated', '#12151C'),
+    primary: v('--accent-primary', '#00E5FF'),
+    secondary: v('--accent-secondary', '#8B5CF6'),
+    text: v('--text-primary', '#E8ECF4'),
+    muted: v('--text-muted', '#8A93A6'),
+  };
+}

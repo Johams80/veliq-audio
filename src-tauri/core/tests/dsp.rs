@@ -1,0 +1,168 @@
+use veliq_core::fft::Fft;
+use veliq_core::loudness::{analyze_loudness, quick_scan, waveform_peaks};
+use veliq_core::oversampler::measure_true_peak;
+use veliq_core::spectrum::SpectrumAnalyzer;
+use veliq_core::tone::{biquad_response_db, shelf_coeffs, Shelf, ToneControl, ToneSettings};
+
+const SR: f64 = 48000.0;
+fn sine(f: f64, secs: f64, amp: f64) -> Vec<f32> {
+    (0..(secs * SR) as usize).map(|i| (amp * (2.0 * std::f64::consts::PI * f * i as f64 / SR).sin()) as f32).collect()
+}
+
+#[test]
+fn fft_round_trip() {
+    let f = Fft::new(1024);
+    let x: Vec<f64> = (0..1024).map(|i| ((i * 37 % 101) as f64 / 50.0) - 1.0).collect();
+    let (mut re, mut im) = (x.clone(), vec![0.0; 1024]);
+    f.forward(&mut re, &mut im);
+    f.inverse(&mut re, &mut im);
+    for i in 0..1024 {
+        assert!((re[i] - x[i]).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn bs1770_sine_reference_levels() {
+    // A 997 Hz sine at -20 dBFS on both channels reads -20 - 3.01 + 3.01 (stereo sum) = -20.0 LUFS +/- 0.1... precisely:
+    // one channel at 0 dBFS = -3.01 LUFS; two channels add 3.01 dB -> 0 dBFS sine stereo = 0.0 LUFS.
+    let x = sine(997.0, 10.0, 0.1);
+    let r = analyze_loudness(&[&x, &x], SR);
+    assert!((r.integrated_lufs - -20.0).abs() < 0.1, "{}", r.integrated_lufs);
+    let q = quick_scan(&[&x, &x], SR);
+    assert!((q.integrated_lufs - r.integrated_lufs).abs() < 1e-9);
+    assert!((q.sample_peak_dbfs - -20.0).abs() < 0.01);
+    assert_eq!(q.clip_events, 0);
+    assert!((r.crest_factor_db - 3.01).abs() < 0.05);
+}
+
+#[test]
+fn true_peak_reads_inter_sample_overs() {
+    // fs/4 sine with 45 deg phase: samples at 0.707 of the true peak
+    let x: Vec<f32> = (0..48000).map(|i| (std::f64::consts::FRAC_PI_2 * i as f64 + std::f64::consts::FRAC_PI_4).sin() as f32).collect();
+    let tp = 20.0 * measure_true_peak(&x, 4).log10();
+    assert!(tp > -0.2, "true peak {tp}");
+    let sp = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!(20.0 * (sp as f64).log10() < -2.9);
+}
+
+#[test]
+fn clipped_runs_are_counted() {
+    let mut x = sine(100.0, 1.0, 1.5);
+    x.iter_mut().for_each(|v| *v = v.clamp(-1.0, 1.0));
+    let q = quick_scan(&[&x], SR);
+    assert!(q.clip_events >= 199 && q.clipped_samples > 1000);
+}
+
+#[test]
+fn tone_shelves_and_flat_bypass() {
+    let c = shelf_coeffs(Shelf::Low, 105.0, 6.0, SR);
+    assert!((biquad_response_db(&c, 20.0, SR) - 6.0).abs() < 0.3);
+    assert!(biquad_response_db(&c, 5000.0, SR).abs() < 0.1);
+    let mut t = ToneControl::new(SR);
+    t.set(ToneSettings { bass_db: 0.0, treble_db: 0.0, balance: 0.0 });
+    assert!(t.is_flat());
+    t.set(ToneSettings { bass_db: 0.0, treble_db: 0.0, balance: 0.5 });
+    let mut f = [1.0, 1.0];
+    t.process_frame(&mut f);
+    assert_eq!(f, [0.5, 1.0]);
+}
+
+#[test]
+fn spectrum_is_calibrated_to_dbfs() {
+    let mut a = SpectrumAnalyzer::new(4096, 1024);
+    let x = sine(1500.0, 0.5, 1.0);
+    let mut best = -300f32;
+    a.push(&x, &mut |col| {
+        let k = (1500.0 / SR * 4096.0).round() as usize;
+        best = best.max(col[k]);
+    });
+    assert!(best.abs() < 0.2, "full-scale sine reads {best} dB");
+}
+
+#[test]
+fn waveform_overview() {
+    let x = sine(10.0, 1.0, 0.8);
+    let p = waveform_peaks(&[&x], 100);
+    assert_eq!(p[0].len(), 200);
+    assert!(p[0].iter().cloned().fold(0f32, f32::max) > 0.79);
+}
+
+#[test]
+fn resampler_keeps_tones_and_rejects_aliases() {
+    use veliq_core::resample::resample;
+    let fs = 88200.0;
+    let n = 88200;
+    let tone = |f: f64, a: f64| (0..n).map(move |i| (a * (2.0 * std::f64::consts::PI * f * i as f64 / fs).sin()) as f32);
+    // 1 kHz at -6 dBFS plus 30 kHz (above the new Nyquist, must be removed)
+    let x: Vec<f32> = tone(1000.0, 0.5).zip(tone(30000.0, 0.5)).map(|(a, b)| a + b).collect();
+    let y = resample(&x, 88200, 48000);
+    assert_eq!(y.len(), 48000);
+    let amp = |sig: &[f32], f: f64, sr: f64| {
+        let (mut re, mut im, mut ws) = (0.0, 0.0, 0.0);
+        let a = sig.len() / 4;
+        let l = sig.len() / 2;
+        for i in 0..l {
+            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / l as f64).cos();
+            let t = (a + i) as f64;
+            re += sig[a + i] as f64 * w * (2.0 * std::f64::consts::PI * f * t / sr).cos();
+            im -= sig[a + i] as f64 * w * (2.0 * std::f64::consts::PI * f * t / sr).sin();
+            ws += w;
+        }
+        2.0 * (re * re + im * im).sqrt() / ws
+    };
+    let keep = 20.0 * (amp(&y, 1000.0, 48000.0) / 0.5).log10();
+    assert!(keep.abs() < 0.05, "1 kHz level change {keep} dB");
+    // 30 kHz would alias to 18 kHz in a naive converter
+    let alias = 20.0 * (amp(&y, 18000.0, 48000.0) / 0.5).log10();
+    assert!(alias < -90.0, "alias at {alias} dB");
+    // upsampling round trip
+    let up = resample(&sine(1000.0, 1.0, 0.5), 48000, 96000);
+    assert_eq!(up.len(), 96000);
+    assert!((20.0 * (amp(&up, 1000.0, 96000.0) / 0.5).log10()).abs() < 0.05);
+
+    // 2× upsampling (44.1 -> 88.2 kHz): flat across the audio band, no images above the old Nyquist
+    let src: Vec<f32> = (0..44100)
+        .map(|i| {
+            let t = i as f64 / 44100.0;
+            (0.25 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin() + 0.25 * (2.0 * std::f64::consts::PI * 18000.0 * t).sin()) as f32
+        })
+        .collect();
+    let up2 = resample(&src, 44100, 88200);
+    assert_eq!(up2.len(), 88200);
+    for f in [1000.0, 18000.0] {
+        let lv = 20.0 * (amp(&up2, f, 88200.0) / 0.25).log10();
+        assert!(lv.abs() < 0.05, "{f} Hz level change {lv} dB");
+    }
+    // images of 1 kHz and 18 kHz at 43.1 kHz and 26.1 kHz
+    for f in [43100.0, 26100.0] {
+        let im = 20.0 * (amp(&up2, f, 88200.0) / 0.25).log10();
+        assert!(im < -90.0, "image at {f} Hz: {im} dB");
+    }
+}
+
+#[test]
+fn streaming_upsampler_matches_the_offline_filter() {
+    use veliq_core::resample::{resample, StreamUpsampler};
+    let x: Vec<f32> = (0..5000).map(|i| (i as f32 * 0.037).sin() * 0.6 + (i as f32 * 0.71).sin() * 0.2).collect();
+    for l in [2usize, 4, 8] {
+        let offline = resample(&x, 44100, 44100 * l as u32);
+        let mut up = StreamUpsampler::new(l, 300);
+        let mut stream = vec![0.0f32; x.len() * l];
+        // uneven block sizes, as an audio callback delivers them
+        let mut pos = 0;
+        for (i, n) in [1usize, 300, 7, 128, 255].iter().cycle().enumerate() {
+            if pos >= x.len() || i > 10_000 {
+                break;
+            }
+            let n = (*n).min(x.len() - pos);
+            up.process(&x[pos..pos + n], &mut stream[pos * l..(pos + n) * l]);
+            pos += n;
+        }
+        let k = up.latency();
+        let mut worst = 0.0f32;
+        for i in 0..(x.len() - k) * l {
+            worst = worst.max((stream[i + k * l] - offline[i]).abs());
+        }
+        assert!(worst < 1e-5, "{l}x: streaming differs from offline by {worst}");
+    }
+}

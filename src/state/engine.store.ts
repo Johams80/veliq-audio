@@ -1,0 +1,798 @@
+import { autoPreampDb, eqResponseDb, logFreqs, EQ_MAX_BANDS, type EqBand } from '../audio/dsp/parametricEq';
+import { EQ_PRESETS } from '../audio/dsp/eqPresets';
+import { loudnessShelves } from '../audio/dsp/loudnessCompensation';
+import type { CrossfeedLevel } from '../audio/dsp/crossfeed';
+import { create } from 'zustand';
+import { APP_CONFIG, type FftSize, type RouteProfileId } from '../config/app.config';
+import { detectCapabilities, probeCapabilityEnv, type Capability } from '../audio/capabilities';
+import type { AnalysisResult, LoadedTrackInfo, SignalPath } from '../audio/engine/AudioEngineAdapter';
+import { getEngine } from '../audio/engine/engineInstance';
+import type { AbMode } from '../audio/engine/protocol';
+import { decideRoute } from '../audio/routing/autoSwitch';
+import { listOutputs, nativeDevices, onDeviceChange, requestDeviceLabels, type OutputDevice } from '../audio/routing/deviceManager';
+import { clamp } from '../audio/dsp/units';
+import { computeGainStaging, type NormalizeMode } from '../audio/engine/gainStaging';
+import { diagnostics } from '../audio/diagnostics/diagnostics';
+import { nativeOutput, onNativeOutput, type NativeOutputInfo } from '../platform/tauri';
+import { useLibraryStore, type LibraryItem } from './library.store';
+import { loadPersisted, savePersisted } from './persist';
+
+export type TransportStatus = 'empty' | 'loading' | 'ready' | 'playing' | 'paused';
+
+export interface RouteLogEntry {
+  at: number;
+  message: string;
+}
+
+/**
+ * Low-rate, authoritative engine state. High-rate telemetry (meters, spectrum,
+ * playhead) is NEVER stored here — canvases read it from the engine directly.
+ */
+export interface EngineState {
+  status: TransportStatus;
+  track: LoadedTrackInfo | null;
+  analysis: AnalysisResult | null;
+  error: string | null;
+  ab: AbMode;
+  volumeDb: number;
+  limiterEnabled: boolean;
+  ceilingDbtp: number;
+  fftSize: FftSize;
+  loop: { a: number | null; b: number | null; enabled: boolean };
+  signalPath: SignalPath | null;
+  capabilities: Capability[];
+  devices: OutputDevice[];
+  labelsAvailable: boolean;
+  selectedSink: string;
+  autoSwitch: boolean;
+  /** Output buffer requested from the browser, ms (0 = 'playback'). */
+  outputBufferMs: number;
+  /** Native app: the output's own report (device, rates, exclusive state); null in a browser. */
+  native: NativeOutputInfo | null;
+  /** Native app (macOS): exclusive (hog) output requested. */
+  exclusive: boolean;
+  setExclusive(on: boolean): Promise<void>;
+  setUpsample(on: boolean): Promise<void>;
+  setOutputBuffer(ms: number): Promise<void>;
+  activeProfile: RouteProfileId | null;
+  routeLog: RouteLogEntry[];
+  tone: { bassDb: number; trebleDb: number; balance: number };
+  /** Parametric EQ. `preampDb` is the manual value; with `autoPreamp` the applied pre-amp is computed. */
+  eq: { enabled: boolean; bands: UiEqBand[]; preampDb: number; autoPreamp: boolean; preset: string | null; presetName: string | null; selected: number | null };
+  /** Headphone crossfeed level (remembered per device with the EQ). */
+  crossfeed: CrossfeedLevel;
+  /** Loudness compensation (ISO 226) following the volume knob; bassDb/trebleDb are what it applies now. */
+  loudness: { enabled: boolean; refPhon: number; bassDb: number; trebleDb: number };
+  userPresets: UserPreset[];
+  /** Remember EQ and crossfeed per output device. */
+  perDevice: boolean;
+  deviceKey: string | null;
+  profiles: Record<string, DeviceProfile>;
+  /** gainDb = normalize gain actually applied (always clean: never past the song's true-peak headroom). */
+  normalize: { enabled: boolean; mode: NormalizeMode; targetLufs: number; gainDb: number };
+  /** Measurement-driven clean gain staging (see audio/engine/gainStaging.ts). */
+  staging: {
+    levelMatch: boolean;
+    rawGainDb: number;
+    sourceLufs: number | null;
+    samplePeakDbfs: number | null;
+    /** From the full analysis; null until it has run. */
+    truePeakDbtp: number | null;
+    clippedSamples: number;
+    clipEvents: number;
+    expectedLufs: number | null;
+    expectedPeakDbtp: number | null;
+    /** The song was too dynamic to reach the target without limiting; it plays below target, untouched. */
+    headroomLimited: boolean;
+    /** dB the limiter takes off the peaks to reach the target (0 = no limiting). */
+    limitingDb: number;
+  };
+
+  loadItem(item: LibraryItem): Promise<void>;
+  togglePlay(): Promise<void>;
+  pause(): void;
+  seek(sec: number): void;
+  markLoop(which: 'a' | 'b'): void;
+  toggleLoop(): void;
+  clearLoop(): void;
+  setAb(mode: AbMode): void;
+  setVolumeDb(db: number): void;
+  setLimiterEnabled(enabled: boolean): void;
+  setCeilingDbtp(db: number): void;
+  setFftSize(size: FftSize): void;
+  refreshCapabilities(): void;
+  refreshDevices(): Promise<void>;
+  requestLabels(): Promise<void>;
+  selectSink(id: string): Promise<void>;
+  setAutoSwitch(on: boolean): void;
+  startRouteWatcher(): () => void;
+  /** Load and start playing a library item. */
+  playItem(item: LibraryItem): Promise<void>;
+  /** Skip forward/back through the queue (Previous restarts the track after 3 s). */
+  skip(dir: 1 | -1): Promise<void>;
+  setTone(t: Partial<EngineState['tone']>): void;
+  setEqEnabled(on: boolean): void;
+  setCrossfeed(level: CrossfeedLevel): void;
+  setLoudness(l: Partial<{ enabled: boolean; refPhon: number }>): void;
+  saveUserPreset(name: string): void;
+  deleteUserPreset(id: string): void;
+  loadUserPreset(id: string): void;
+  /** Load a headphone correction (e.g. from AutoEq) into the EQ. */
+  applyCorrection(name: string, bands: EqBand[], preampDb: number): void;
+  setPerDevice(on: boolean): void;
+  forgetProfile(key: string): void;
+  addEqBand(b?: Partial<EqBand>): void;
+  updateEqBand(id: number, b: Partial<EqBand>): void;
+  removeEqBand(id: number): void;
+  selectEqBand(id: number | null): void;
+  setEqPreamp(db: number): void;
+  setEqAutoPreamp(on: boolean): void;
+  loadEqPreset(id: string): void;
+  setNormalize(n: Partial<Pick<EngineState['normalize'], 'enabled' | 'mode' | 'targetLufs'>>): void;
+  applyNormalize(): void;
+  setStaging(s: Partial<Pick<EngineState['staging'], 'levelMatch'>>): void;
+}
+
+export const NORMALIZE_LIMITS = { minLufs: -24, maxLufs: -8, maxBoostDb: 12, maxCutDb: -24 };
+
+// v2: default normalize target changed to −10 LUFS and ceilings became presets.
+export type UiEqBand = EqBand & { id: number };
+
+/** EQ as saved (no UI ids). */
+export interface SavedEq {
+  enabled: boolean;
+  bands: EqBand[];
+  preampDb: number;
+  autoPreamp: boolean;
+  preset: string | null;
+  presetName?: string | null;
+}
+export interface UserPreset {
+  id: string;
+  name: string;
+  bands: EqBand[];
+  preampDb: number;
+  autoPreamp: boolean;
+}
+export interface DeviceProfile {
+  eq: SavedEq;
+  crossfeed: CrossfeedLevel;
+}
+
+const listening = loadPersisted('listening.v1', {
+  crossfeed: 0 as CrossfeedLevel,
+  loudness: { enabled: false, refPhon: 80 },
+  userPresets: [] as UserPreset[],
+  perDevice: true,
+  profiles: {} as Record<string, DeviceProfile>,
+});
+
+let nextBandId = 1;
+/** Set by the store: switch EQ/crossfeed profile to an output device. */
+let deviceSwitch: (key: string) => void = () => undefined;
+/** Set by the store: level loudness compensation currently adds to the volume (dB). */
+let loudnessComp: () => number = () => 0;
+
+function clampBand(b: UiEqBand): UiEqBand {
+  return {
+    ...b,
+    freq: Math.min(20000, Math.max(20, b.freq)),
+    gainDb: Math.min(12, Math.max(-12, b.gainDb)),
+    q: Math.min(24, Math.max(0.1, b.q)),
+  };
+}
+
+/** The pre-amp actually applied: auto keeps the EQ's peak boost at 0 dB. */
+export function effectivePreamp(eq: EngineState['eq']): number {
+  return eq.autoPreamp ? autoPreampDb(eq.bands) : eq.preampDb;
+}
+
+const PEAK_GRID = logFreqs(160);
+/** Highest level the EQ (with its pre-amp) adds anywhere, dB ≥ 0. */
+function eqPeakDb(eq: EngineState['eq']): number {
+  if (!eq.enabled || (!eq.bands.length && eq.preampDb === 0)) return 0;
+  return Math.max(0, ...eqResponseDb(eq.bands, effectivePreamp(eq), PEAK_GRID));
+}
+
+const sound = loadPersisted('sound.v2', {
+  levelMatch: APP_CONFIG.audio.gainStaging.defaultLevelMatch as boolean,
+  tone: { bassDb: 0, trebleDb: 0, balance: 0 },
+  eq: { enabled: true, bands: [] as EqBand[], preampDb: 0, autoPreamp: false, preset: 'flat' as string | null },
+  normalize: { enabled: false, mode: APP_CONFIG.audio.normalize.defaultMode as NormalizeMode, targetLufs: APP_CONFIG.audio.normalize.defaultTargetLufs as number },
+  limiterEnabled: APP_CONFIG.audio.limiter.defaultEnabled as boolean,
+  ceilingDbtp: APP_CONFIG.audio.limiter.defaultCeilingDbtp as number,
+});
+
+const A = APP_CONFIG.audio;
+
+const EMPTY_STAGING: EngineState['staging'] = {
+  levelMatch: true,
+  rawGainDb: 0,
+  sourceLufs: null,
+  samplePeakDbfs: null,
+  truePeakDbtp: null,
+  clippedSamples: 0,
+  clipEvents: 0,
+  expectedLufs: null,
+  expectedPeakDbtp: null,
+  headroomLimited: false,
+  limitingDb: 0,
+};
+
+function currentSeconds(): number {
+  const t = getEngine().telemetry();
+  return t.positionSamples() / t.sampleRate();
+}
+
+export const useEngineStore = create<EngineState>()((set, get) => {
+  const log = (message: string) => set((s) => ({ routeLog: [{ at: Date.now(), message }, ...s.routeLog].slice(0, 50) }));
+
+  const pushLoop = () => {
+    const { loop } = get();
+    if (loop.a !== null && loop.b !== null) getEngine().setLoop(loop.a, loop.b, loop.enabled);
+    else getEngine().setLoop(0, 0, false);
+  };
+
+  /** Send the EQ to the engine (bypassed when off), refresh the limiting estimate, save. */
+  const savedEq = (eq: EngineState['eq']): SavedEq => ({
+    enabled: eq.enabled,
+    bands: eq.bands.map(({ id: _id, ...b }) => b),
+    preampDb: eq.preampDb,
+    autoPreamp: eq.autoPreamp,
+    preset: eq.preset,
+    presetName: eq.presetName,
+  });
+  const persistListening = () => {
+    const { crossfeed, loudness, userPresets, perDevice, profiles } = get();
+    savePersisted('listening.v1', { crossfeed, loudness: { enabled: loudness.enabled, refPhon: loudness.refPhon }, userPresets, perDevice, profiles });
+  };
+  /** Store the current EQ + crossfeed as this output's profile. */
+  const rememberProfile = () => {
+    const { perDevice, deviceKey, eq, crossfeed, profiles } = get();
+    if (!perDevice || !deviceKey) return;
+    set({ profiles: { ...profiles, [deviceKey]: { eq: savedEq(eq), crossfeed } } });
+  };
+
+  /** Loudness compensation for the current knob: shelves, and the level they move to the volume. */
+  const loudnessNow = () => {
+    const { loudness, volumeDb } = get();
+    if (!loudness.enabled || volumeDb <= A.volume.minDb) return { bassDb: 0, trebleDb: 0, bands: [] as EqBand[], comp: 0 };
+    const sh = loudnessShelves(volumeDb, loudness.refPhon);
+    return { ...sh, comp: Math.max(sh.bassDb, sh.trebleDb) };
+  };
+
+  /**
+   * Volume sent to the engine: the knob, plus the level loudness compensation took out of the
+   * samples (its shelves run with a matching negative pre-amp, so they never add digital peaks;
+   * the boost is made with the volume instead: the device's own control when it has one).
+   */
+  const applyVolume = () => {
+    const v = get().volumeDb;
+    const comp = loudnessNow().comp;
+    getEngine().setVolumeDb(v <= A.volume.minDb ? -Infinity : Math.min(A.volume.maxDb, v + comp));
+  };
+
+  /** Send the EQ (user bands + loudness shelves) to the engine, refresh estimates, save. */
+  const applyEq = () => {
+    const { eq } = get();
+    const ld = loudnessNow();
+    const bands = [...(eq.enabled ? eq.bands.map(({ id: _id, ...b }) => b) : []), ...ld.bands];
+    getEngine().setEq(bands, (eq.enabled ? effectivePreamp(eq) : 0) - ld.comp);
+    set({ loudness: { ...get().loudness, bassDb: ld.bassDb, trebleDb: ld.trebleDb } });
+    applyVolume();
+    get().applyNormalize();
+    rememberProfile();
+    persistSound();
+    persistListening();
+  };
+
+  /** Switch to a device's saved profile (or keep the current settings for a new device). */
+  const useDevice = (key: string) => {
+    if (key === get().deviceKey) return;
+    set({ deviceKey: key });
+    const prof = get().perDevice ? get().profiles[key] : undefined;
+    if (prof) {
+      const e = prof.eq;
+      set({
+        eq: { ...get().eq, enabled: e.enabled, bands: e.bands.map((b) => ({ ...b, id: nextBandId++ })), preampDb: e.preampDb, autoPreamp: e.autoPreamp, preset: e.preset, presetName: e.presetName ?? null, selected: null },
+        crossfeed: prof.crossfeed,
+      });
+      getEngine().setCrossfeed(prof.crossfeed);
+      log(`EQ and crossfeed for “${key}” loaded.`);
+    }
+    applyEq();
+  };
+
+  const persistSound = () => {
+    const { tone, eq, normalize, limiterEnabled, ceilingDbtp, staging } = get();
+    savePersisted('sound.v2', {
+      levelMatch: staging.levelMatch,
+      tone,
+      eq: { enabled: eq.enabled, bands: eq.bands.map(({ id: _id, ...b }) => b), preampDb: eq.preampDb, autoPreamp: eq.autoPreamp, preset: eq.preset },
+      normalize: { enabled: normalize.enabled, mode: normalize.mode, targetLufs: normalize.targetLufs },
+      limiterEnabled,
+      ceilingDbtp,
+    });
+  };
+
+  /** Exclusive output that auto-switching took for an HDMI route (released when the route changes). */
+  let autoExclusive = false;
+  const applyRoute = () => {
+    const { devices, selectedSink, autoSwitch, activeProfile } = get();
+    const engine = getEngine();
+    const exclusiveSupported = engine.kind === 'tauri-native' && nativeOutput()?.exclusiveSupported === true;
+    const decision = decideRoute(devices, selectedSink, exclusiveSupported);
+    if (decision.profile === activeProfile) return;
+    set({ activeProfile: decision.profile });
+    if (autoSwitch && decision.limiterCeilingDbtp !== null) get().setCeilingDbtp(decision.limiterCeilingDbtp);
+    if (autoSwitch && exclusiveSupported && engine.setExclusive) {
+      const wants = decision.profile !== null && APP_CONFIG.routeProfiles[decision.profile].requestExclusive;
+      if (wants && !engine.exclusiveRequested) {
+        autoExclusive = true;
+        void engine.setExclusive(true);
+      } else if (!wants && autoExclusive) {
+        autoExclusive = false;
+        void engine.setExclusive(false);
+      }
+    }
+    log(autoSwitch ? `Route → ${decision.reason}` : `Detected ${decision.reason} (auto-switch off)`);
+  };
+
+  deviceSwitch = useDevice;
+  loudnessComp = () => loudnessNow().comp;
+
+  return {
+    status: 'empty',
+    track: null,
+    analysis: null,
+    error: null,
+    ab: 'processed',
+    volumeDb: A.volume.defaultDb,
+    limiterEnabled: sound.limiterEnabled,
+    ceilingDbtp: sound.ceilingDbtp,
+    fftSize: A.defaultFftSize as FftSize,
+    loop: { a: null, b: null, enabled: false },
+    signalPath: null,
+    capabilities: [],
+    devices: [],
+    labelsAvailable: false,
+    selectedSink: 'default',
+    autoSwitch: true,
+    outputBufferMs: getEngine().outputBuffer,
+    native: nativeOutput(),
+    exclusive: getEngine().exclusiveRequested ?? false,
+    setUpsample: async (on) => {
+      const engine = getEngine();
+      if (!engine.setUpsample) return;
+      await engine.setUpsample(on);
+      set({ signalPath: engine.signalPath() });
+      log(on ? 'Upsampling to the highest rate the device supports.' : 'Playing every file at its own rate.');
+    },
+    setExclusive: async (on) => {
+      const engine = getEngine();
+      if (!engine.setExclusive) return;
+      autoExclusive = false; // a manual choice wins over auto-switching
+      await engine.setExclusive(on);
+      set({ exclusive: on, signalPath: engine.signalPath() });
+      log(on ? 'Exclusive output requested.' : 'Exclusive output released.');
+    },
+    activeProfile: null,
+    routeLog: [],
+    tone: sound.tone,
+    eq: {
+      enabled: sound.eq?.enabled ?? true,
+      bands: (sound.eq?.bands ?? []).slice(0, EQ_MAX_BANDS).map((b) => ({ ...b, id: nextBandId++ })),
+      preampDb: sound.eq?.preampDb ?? 0,
+      autoPreamp: sound.eq?.autoPreamp ?? false,
+      preset: sound.eq?.preset ?? null,
+      presetName: (sound.eq as SavedEq | undefined)?.presetName ?? null,
+      selected: null,
+    },
+    crossfeed: listening.crossfeed,
+    loudness: { enabled: listening.loudness.enabled, refPhon: listening.loudness.refPhon, bassDb: 0, trebleDb: 0 },
+    userPresets: listening.userPresets,
+    perDevice: listening.perDevice,
+    deviceKey: null,
+    profiles: listening.profiles,
+    normalize: { ...sound.normalize, mode: sound.normalize.mode === 'target' ? 'target' : 'maxClean', gainDb: 0 },
+    staging: { ...EMPTY_STAGING, levelMatch: sound.levelMatch },
+
+    loadItem: async (item) => {
+      diagnostics.log('track', `open “${item.name}”`);
+      const engine = getEngine();
+      const prev = { analysis: get().analysis, loop: get().loop };
+      set({ status: 'loading', error: null, analysis: null, loop: { a: null, b: null, enabled: false } });
+      try {
+        const track = await engine.load(item.file);
+        useLibraryStore.getState().setCurrent(item.id);
+        const { tone } = get();
+        engine.setTone(tone.bassDb, tone.trebleDb, tone.balance);
+        applyEq();
+        engine.setCrossfeed(get().crossfeed);
+        engine.setLimiter(get().limiterEnabled, get().ceilingDbtp);
+        const scan = track.scan;
+        set({
+          track,
+          status: 'ready',
+          signalPath: engine.signalPath(),
+          staging: {
+            ...get().staging,
+            // A true peak measured on an earlier play gives the exact headroom from the first sample.
+            truePeakDbtp: useLibraryStore.getState().truePeaks[item.key] ?? null,
+            sourceLufs: scan ? scan.integratedLufs : null,
+            samplePeakDbfs: scan ? scan.samplePeakDbfs : null,
+            clippedSamples: scan?.clippedSamples ?? 0,
+            clipEvents: scan?.clipEvents ?? 0,
+          },
+        });
+        get().applyNormalize(); // staging from the pre-scan is in place before play
+      } catch (err) {
+        // The previous track is still loaded: keep its analysis and loop.
+        set({ status: get().track ? 'ready' : 'empty', error: err instanceof Error ? err.message : String(err), ...(get().track ? prev : {}) });
+      }
+    },
+    togglePlay: async () => {
+      const { status } = get();
+      const engine = getEngine();
+      if (status === 'playing') {
+        engine.pause();
+        set({ status: 'paused' });
+      } else if (status === 'ready' || status === 'paused') {
+        await engine.play();
+        set({ status: 'playing', signalPath: engine.signalPath() });
+      }
+    },
+    pause: () => {
+      if (get().status !== 'playing') return;
+      getEngine().pause();
+      set({ status: 'paused' });
+    },
+    seek: (sec) => {
+      const d = get().track?.durationSec ?? 0;
+      getEngine().seek(clamp(sec, 0, d));
+    },
+    markLoop: (which) => {
+      const t = currentSeconds();
+      const loop = { ...get().loop, [which]: t };
+      if (loop.a !== null && loop.b !== null && loop.b < loop.a) [loop.a, loop.b] = [loop.b, loop.a];
+      if (loop.a !== null && loop.b !== null) loop.enabled = true;
+      set({ loop });
+      pushLoop();
+    },
+    toggleLoop: () => {
+      const { loop } = get();
+      if (loop.a === null || loop.b === null) return;
+      set({ loop: { ...loop, enabled: !loop.enabled } });
+      pushLoop();
+    },
+    clearLoop: () => {
+      set({ loop: { a: null, b: null, enabled: false } });
+      pushLoop();
+    },
+    setAb: (mode) => {
+      getEngine().setAb(mode);
+      set({ ab: mode });
+    },
+    setVolumeDb: (db) => {
+      lastLocalVolumeAt = Date.now();
+      const v = clamp(db, A.volume.minDb, A.volume.maxDb);
+      set({ volumeDb: v });
+      if (!get().loudness.enabled) return applyVolume();
+      // Loudness compensation follows the knob: resend the shelves when they move noticeably.
+      const { bassDb, trebleDb } = loudnessNow();
+      const cur = get().loudness;
+      if (Math.abs(bassDb - cur.bassDb) >= 0.2 || Math.abs(trebleDb - cur.trebleDb) >= 0.2) applyEq();
+      else applyVolume();
+    },
+    setLimiterEnabled: (enabled) => {
+      getEngine().setLimiter(enabled, get().ceilingDbtp);
+      set({ limiterEnabled: enabled });
+      get().applyNormalize();
+      persistSound();
+    },
+    setCeilingDbtp: (db) => {
+      const c = clamp(db, A.limiter.minCeilingDbtp, A.limiter.maxCeilingDbtp);
+      getEngine().setLimiter(get().limiterEnabled, c);
+      set({ ceilingDbtp: c });
+      get().applyNormalize();
+      persistSound();
+    },
+    setFftSize: (size) => {
+      if (!(A.fftSizes as readonly number[]).includes(size)) return;
+      getEngine().setFftSize(size);
+      set({ fftSize: size });
+    },
+    refreshCapabilities: () => set({ capabilities: detectCapabilities(probeCapabilityEnv(false)), signalPath: getEngine().signalPath() }),
+    refreshDevices: async () => {
+      try {
+        const { devices, labelsAvailable } = await listOutputs();
+        set({ devices, labelsAvailable });
+        applyRoute();
+      } catch (err) {
+        log(`Device enumeration failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    requestLabels: async () => {
+      const ok = await requestDeviceLabels();
+      log(ok ? 'Device names granted by the browser.' : 'Device-name permission was declined; route detection stays limited.');
+      await get().refreshDevices();
+    },
+    selectSink: async (id) => {
+      try {
+        await getEngine().setSink(id);
+        set({ selectedSink: id });
+        log(`Output device set via setSinkId.`);
+        applyRoute();
+      } catch (err) {
+        set({ error: err instanceof Error ? err.message : String(err) });
+      }
+    },
+    setOutputBuffer: async (ms) => {
+      const engine = getEngine();
+      engine.setOutputBuffer(ms);
+      set({ outputBufferMs: engine.outputBuffer });
+      diagnostics.log('output', `buffer → ${ms > 0 ? `${ms} ms` : engine.kind === 'tauri-native' ? 'native default' : 'playback (browser default)'}`);
+      // The native engine reopens its stream itself, keeping the playback position.
+      if (engine.kind === 'tauri-native') return;
+      // Rebuild the audio graph now by reopening the current track where it was.
+      const lib = useLibraryStore.getState();
+      const item = lib.items.find((i) => i.id === lib.currentId);
+      if (!item || !get().track) return;
+      const at = currentSeconds();
+      const wasPlaying = get().status === 'playing';
+      if (wasPlaying) engine.pause();
+      await get().loadItem(item);
+      get().seek(at);
+      if (wasPlaying) await get().togglePlay();
+    },
+    setAutoSwitch: (on) => {
+      set({ autoSwitch: on, activeProfile: null });
+      applyRoute();
+    },
+    playItem: async (item) => {
+      await get().loadItem(item);
+      if (get().track && get().status !== 'playing') await get().togglePlay();
+    },
+    skip: async (dir) => {
+      const lib = useLibraryStore.getState();
+      const wasPlaying = get().status === 'playing';
+      if (dir === -1 && get().track && currentSeconds() > 3) {
+        get().seek(0);
+        return;
+      }
+      const item = dir === 1 ? lib.next() : lib.previous();
+      if (!item) {
+        if (dir === -1) get().seek(0);
+        return;
+      }
+      await get().loadItem(item);
+      if (wasPlaying) await get().togglePlay();
+    },
+    setEqEnabled: (on) => {
+      set({ eq: { ...get().eq, enabled: on } });
+      applyEq();
+    },
+    addEqBand: (b) => {
+      const eq = get().eq;
+      if (eq.bands.length >= EQ_MAX_BANDS) return;
+      const band: UiEqBand = { kind: 'bell', freq: 1000, gainDb: 0, q: 1, enabled: true, ...b, id: nextBandId++ };
+      set({ eq: { ...eq, bands: [...eq.bands, band].sort((x, y) => x.freq - y.freq), preset: null, presetName: null, selected: band.id } });
+      applyEq();
+    },
+    updateEqBand: (id, b) => {
+      const eq = get().eq;
+      const bands = eq.bands.map((x) => (x.id === id ? clampBand({ ...x, ...b }) : x));
+      set({ eq: { ...eq, bands, preset: null, presetName: null } });
+      applyEq();
+    },
+    removeEqBand: (id) => {
+      const eq = get().eq;
+      set({ eq: { ...eq, bands: eq.bands.filter((x) => x.id !== id), preset: null, presetName: null, selected: eq.selected === id ? null : eq.selected } });
+      applyEq();
+    },
+    selectEqBand: (id) => set({ eq: { ...get().eq, selected: id } }),
+    setEqPreamp: (db) => {
+      set({ eq: { ...get().eq, preampDb: clamp(db, -24, 6), autoPreamp: false } });
+      applyEq();
+    },
+    setEqAutoPreamp: (on) => {
+      set({ eq: { ...get().eq, autoPreamp: on } });
+      applyEq();
+    },
+    loadEqPreset: (id) => {
+      const p = EQ_PRESETS.find((x) => x.id === id);
+      if (!p) return;
+      set({ eq: { ...get().eq, enabled: true, bands: p.bands.map((b) => ({ ...b, id: nextBandId++ })), preset: id, presetName: p.label, selected: null } });
+      applyEq();
+    },
+    setCrossfeed: (level) => {
+      getEngine().setCrossfeed(level);
+      set({ crossfeed: level });
+      rememberProfile();
+      persistListening();
+    },
+    setLoudness: (l) => {
+      const cur = get().loudness;
+      set({ loudness: { ...cur, ...l, refPhon: clamp(l.refPhon ?? cur.refPhon, 60, 90) } });
+      applyEq();
+    },
+    saveUserPreset: (name) => {
+      const eq = get().eq;
+      const id = `user:${Date.now().toString(36)}`;
+      const preset: UserPreset = { id, name: name.trim().slice(0, 40) || 'My preset', bands: eq.bands.map(({ id: _id, ...b }) => b), preampDb: eq.preampDb, autoPreamp: eq.autoPreamp };
+      set({ userPresets: [...get().userPresets, preset], eq: { ...eq, preset: id, presetName: preset.name } });
+      rememberProfile();
+      persistSound();
+      persistListening();
+      log(`Saved EQ preset “${preset.name}”.`);
+    },
+    deleteUserPreset: (id) => {
+      const eq = get().eq;
+      set({ userPresets: get().userPresets.filter((p) => p.id !== id), eq: eq.preset === id ? { ...eq, preset: null, presetName: null } : eq });
+      persistListening();
+    },
+    loadUserPreset: (id) => {
+      const p = get().userPresets.find((x) => x.id === id);
+      if (!p) return;
+      set({ eq: { ...get().eq, enabled: true, bands: p.bands.map((b) => ({ ...b, id: nextBandId++ })), preampDb: p.preampDb, autoPreamp: p.autoPreamp, preset: id, presetName: p.name, selected: null } });
+      applyEq();
+    },
+    applyCorrection: (name, bands, preampDb) => {
+      // The correction's own pre-amp keeps its boosts from adding level.
+      set({
+        eq: { ...get().eq, enabled: true, bands: bands.slice(0, EQ_MAX_BANDS).map((b) => clampBand({ ...b, id: nextBandId++ })), preampDb: clamp(preampDb, -24, 6), autoPreamp: false, preset: `autoeq:${name}`, presetName: name, selected: null },
+      });
+      applyEq();
+      log(`Headphone correction “${name}” loaded into the EQ.`);
+    },
+    setPerDevice: (on) => {
+      set({ perDevice: on });
+      if (on) rememberProfile();
+      persistListening();
+    },
+    forgetProfile: (key) => {
+      const { [key]: _gone, ...rest } = get().profiles;
+      set({ profiles: rest });
+      persistListening();
+    },
+    setTone: (t) => {
+      const tone = { ...get().tone, ...t };
+      tone.bassDb = clamp(tone.bassDb, -12, 12);
+      tone.trebleDb = clamp(tone.trebleDb, -12, 12);
+      tone.balance = clamp(tone.balance, -1, 1);
+      getEngine().setTone(tone.bassDb, tone.trebleDb, tone.balance);
+      set({ tone });
+      get().applyNormalize(); // refreshes the limiting estimate (a boost never lowers the gain)
+      persistSound();
+    },
+    setNormalize: (n) => {
+      const cur = get().normalize;
+      const targetLufs = clamp(n.targetLufs ?? cur.targetLufs, NORMALIZE_LIMITS.minLufs, NORMALIZE_LIMITS.maxLufs);
+      set({ normalize: { ...cur, ...n, targetLufs } });
+      get().applyNormalize();
+      persistSound();
+    },
+    applyNormalize: () => {
+      const { normalize, staging, tone, ceilingDbtp, limiterEnabled } = get();
+      const r = computeGainStaging({
+        mode: normalize.mode,
+        sourceLufs: staging.sourceLufs,
+        truePeakDbtp: staging.truePeakDbtp,
+        samplePeakDbfs: staging.samplePeakDbfs,
+        normalize: normalize.enabled,
+        targetLufs: normalize.targetLufs,
+        // With the limiter off, full scale is the hard ceiling.
+        ceilingDbtp: limiterEnabled ? ceilingDbtp : 0,
+        // Tone and EQ boosts never lower the gain; they only raise the limiting estimate.
+        toneBoostDb: Math.max(0, tone.bassDb, tone.trebleDb) + eqPeakDb(get().eq),
+        levelMatch: staging.levelMatch,
+        limiterOn: limiterEnabled,
+      });
+      const engine = getEngine();
+      engine.setNormalizeGainDb(r.gainDb);
+      engine.setRawGainDb(r.rawGainDb);
+      set({
+        normalize: { ...normalize, gainDb: r.gainDb },
+        staging: {
+          ...staging,
+          rawGainDb: r.rawGainDb,
+          expectedLufs: r.expectedOutputLufs,
+          expectedPeakDbtp: r.expectedPeakDbtp,
+          headroomLimited: r.headroomLimited,
+          limitingDb: r.limitingDb,
+        },
+      });
+    },
+    setStaging: (patch) => {
+      set({ staging: { ...get().staging, ...patch } });
+      get().applyNormalize();
+      persistSound();
+    },
+    startRouteWatcher: () => {
+      void get().refreshDevices();
+      return onDeviceChange(() => {
+        log('Device change detected (devicechange).');
+        void get().refreshDevices();
+      });
+    },
+  };
+});
+
+/** Wire engine events into the store once. */
+/** When the knob was last moved in VELIQ (to tell our own hardware-volume echoes from volume keys). */
+let lastLocalVolumeAt = 0;
+let wired = false;
+export function wireEngineEvents(): void {
+  if (wired) return;
+  wired = true;
+  // Native app: keep device/rate/exclusive facts, capabilities and the signal path current.
+  onNativeOutput(() => {
+    const info = nativeOutput();
+    // The device list shows what the engine is really set to: "System default" or a fixed device.
+    useEngineStore.setState({
+      native: info,
+      exclusive: info?.exclusiveRequested ?? false,
+      // Keep the device list current with every route change (headphones in or out).
+      ...(info ? { selectedSink: info.followDefault ? 'default' : info.deviceName, devices: nativeDevices(info), labelsAvailable: true } : {}),
+    });
+    // Re-run route matching (profile highlight, auto-exclusive) for the new device.
+    if (info) void useEngineStore.getState().refreshDevices();
+    // One volume: with a hardware volume control the knob follows the device (volume keys,
+    // Control Center), ignoring the echo of VELIQ's own changes.
+    if (info?.deviceName) deviceSwitch(info.deviceName);
+    const hv = info?.hwVolume;
+    if (hv && Date.now() - lastLocalVolumeAt > 600) {
+      // The device runs at knob + loudness compensation; show the knob.
+      const db = hv.muted ? A.volume.minDb : Math.min(A.volume.maxDb, Math.max(A.volume.minDb, hv.db - loudnessComp()));
+      if (Math.abs(db - useEngineStore.getState().volumeDb) > 0.25) useEngineStore.setState({ volumeDb: db });
+    }
+    useEngineStore.getState().refreshCapabilities();
+  });
+  getEngine().on({
+    ended: () => {
+      const lib = useLibraryStore.getState();
+      const next = lib.autoAdvance || lib.repeat === 'one' ? lib.next({ auto: true }) : null;
+      if (next) void useEngineStore.getState().playItem(next);
+      else useEngineStore.setState({ status: 'paused' });
+    },
+    analysis: (analysis) => {
+      const st = useEngineStore.getState();
+      if (st.track?.id !== analysis.trackId) return;
+      useEngineStore.setState({ analysis });
+      const lib = useLibraryStore.getState();
+      const cur = lib.items.find((i) => i.id === lib.currentId);
+      if (cur) lib.setLoudness(cur.key, analysis.loudness.integratedLufs);
+      // Remember the true peak for next time. The gain is NOT changed mid-song (that would be an
+      // audible level step); this play keeps the gain set before it started.
+      if (cur) lib.setTruePeak(cur.key, analysis.loudness.truePeakDbtp);
+      if (st.staging.sourceLufs === null) {
+        // No pre-scan made it in time: the analysis is the first measurement, so apply it now.
+        useEngineStore.setState({
+          staging: {
+            ...st.staging,
+            sourceLufs: analysis.loudness.integratedLufs,
+            samplePeakDbfs: analysis.loudness.samplePeakDbfs,
+            truePeakDbtp: analysis.loudness.truePeakDbtp,
+          },
+        });
+        useEngineStore.getState().applyNormalize();
+      }
+    },
+    scan: ({ trackId, scan }) => {
+      const st = useEngineStore.getState();
+      if (st.track?.id !== trackId) return;
+      useEngineStore.setState({
+        staging: {
+          ...st.staging,
+          sourceLufs: scan.integratedLufs,
+          samplePeakDbfs: scan.samplePeakDbfs,
+          clippedSamples: scan.clippedSamples,
+          clipEvents: scan.clipEvents,
+        },
+      });
+      useEngineStore.getState().applyNormalize();
+    },
+    error: (message) => useEngineStore.setState({ error: message }),
+    latency: () => useEngineStore.setState({ signalPath: getEngine().signalPath() }),
+  });
+}

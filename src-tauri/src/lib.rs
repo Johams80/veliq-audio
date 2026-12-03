@@ -1,0 +1,318 @@
+//! VELIQ native shell (Tauri v2). The web UI stays the same; when it runs
+//! inside this app, `TauriNativeAdapter` drives the native engine here instead
+//! of the browser's Web Audio engine.
+//!
+//! IPC surface:
+//!   commands  native_info, load_track (raw file bytes), engine_cmd, set_output
+//!   events    veliq://telemetry (~30 Hz), veliq://analysis, veliq://route
+
+mod decode;
+mod output;
+mod platform;
+mod telemetry;
+
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+use veliq_core::loudness::{analyze_loudness, quick_scan, waveform_peaks};
+use veliq_core::Track;
+
+use output::{Ctl, EngineCmd, OutputInfo};
+use telemetry::{Shared, SharedTelemetry};
+
+struct AppState {
+    ctl: Mutex<Sender<Ctl>>,
+}
+
+impl AppState {
+    fn send(&self, msg: Ctl) -> Result<(), String> {
+        self.ctl
+            .lock()
+            .map_err(|_| "engine unavailable".to_string())?
+            .send(msg)
+            .map_err(|_| "engine stopped".to_string())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScanOut {
+    integrated_lufs: Option<f64>,
+    sample_peak_dbfs: f64,
+    clipped_samples: u64,
+    clip_events: u64,
+    duration_sec: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoadReply {
+    track_id: u64,
+    sample_rate: u32,
+    channels: usize,
+    frames: usize,
+    duration_sec: f64,
+    bit_depth: Option<u32>,
+    codec: String,
+    scan: ScanOut,
+    /// Min/max overview per channel: [min0, max0, min1, max1, ...].
+    waveform: Vec<Vec<f32>>,
+    waveform_buckets: usize,
+    output: OutputInfo,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnalysisEvent {
+    track_id: u64,
+    integrated_lufs: Option<f64>,
+    loudness_range_lu: f64,
+    sample_peak_dbfs: f64,
+    true_peak_dbtp: f64,
+    rms_dbfs: f64,
+    crest_factor_db: f64,
+    duration_sec: f64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelemetryEvent {
+    /// [peakL, peakR, meanSqL, meanSqR, absMeanL, absMeanR, limiterGain, frames], same as the web engine.
+    meter: [f32; 8],
+    /// Latest spectrum column in tenths of a dB (null if none since the last event).
+    spectrum: Option<Vec<i16>>,
+    position: usize,
+    playing: bool,
+    ended: u32,
+    latency_samples: Option<usize>,
+    overruns: u32,
+    worst_callback_ratio: f32,
+}
+
+fn finite(v: f64) -> Option<f64> {
+    v.is_finite().then_some(v)
+}
+
+fn header<'a>(req: &'a tauri::ipc::Request<'_>, name: &str) -> Option<&'a str> {
+    req.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+// Async so waiting on the output thread never blocks the window's main thread.
+#[tauri::command]
+async fn native_info(state: State<'_, AppState>) -> Result<OutputInfo, String> {
+    let (tx, rx) = mpsc::channel();
+    state.send(Ctl::Info(tx))?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|_| "engine did not answer".to_string())
+}
+
+#[tauri::command]
+fn engine_cmd(cmd: EngineCmd, state: State<'_, AppState>) -> Result<(), String> {
+    state.send(Ctl::Engine(cmd))
+}
+
+/// The output device's hardware volume, in dB; `null` mutes.
+#[tauri::command]
+fn set_hw_volume(db: Option<f64>, state: State<'_, AppState>) -> Result<(), String> {
+    state.send(Ctl::HwVolume(db.filter(|v| v.is_finite())))
+}
+
+#[tauri::command]
+async fn set_output(
+    device: Option<String>,
+    exclusive: bool,
+    buffer_frames: u32,
+    upsample: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<OutputInfo, String> {
+    let (tx, rx) = mpsc::channel();
+    state.send(Ctl::SetOutput {
+        device,
+        exclusive,
+        buffer_frames,
+        upsample: upsample.unwrap_or(true),
+        reply: tx,
+    })?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(20)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|_| "output did not answer".to_string())?
+}
+
+/// Body: the raw file bytes. Headers: x-track-id, x-ext (file extension hint), x-buckets.
+#[tauri::command]
+async fn load_track(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<LoadReply, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("load_track expects the file bytes as a raw body".into());
+    };
+    let bytes = bytes.clone();
+    let track_id: u64 = header(&request, "x-track-id")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let ext = header(&request, "x-ext").map(|s| s.to_ascii_lowercase());
+    let buckets: usize = header(&request, "x-buckets")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2000)
+        .clamp(100, 10_000);
+    let ctl = state.ctl.lock().map_err(|_| "engine unavailable")?.clone();
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<LoadReply, String> {
+        let d = decode::decode(bytes, ext.as_deref())?;
+        let views: Vec<&[f32]> = d.channels.iter().map(|c| c.as_slice()).collect();
+        let fs = d.sample_rate as f64;
+        let scan = quick_scan(&views, fs);
+        let waveform = waveform_peaks(&views, buckets);
+        let frames = d.channels[0].len();
+        let track = Arc::new(Track {
+            channels: d.channels,
+            sample_rate: d.sample_rate,
+        });
+
+        let (tx, rx) = mpsc::channel();
+        ctl.send(Ctl::Load {
+            track: track.clone(),
+            reply: tx,
+        })
+        .map_err(|_| "engine stopped")?;
+        let loaded = rx
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| "output did not answer")??;
+
+        // Full analysis (true peak, LRA) in the background; the UI gets it as an event.
+        let app2 = app.clone();
+        std::thread::spawn(move || {
+            let views: Vec<&[f32]> = track.channels.iter().map(|c| c.as_slice()).collect();
+            let r = analyze_loudness(&views, track.sample_rate as f64);
+            let _ = app2.emit(
+                "veliq://analysis",
+                AnalysisEvent {
+                    track_id,
+                    integrated_lufs: finite(r.integrated_lufs),
+                    loudness_range_lu: r.loudness_range_lu,
+                    sample_peak_dbfs: r.sample_peak_dbfs,
+                    true_peak_dbtp: r.true_peak_dbtp,
+                    rms_dbfs: r.rms_dbfs,
+                    crest_factor_db: r.crest_factor_db,
+                    duration_sec: r.duration_sec,
+                },
+            );
+        });
+
+        Ok(LoadReply {
+            track_id,
+            sample_rate: d.sample_rate,
+            channels: d.source_channels,
+            frames,
+            duration_sec: frames as f64 / fs,
+            bit_depth: d.bit_depth,
+            codec: d.codec,
+            scan: ScanOut {
+                integrated_lufs: finite(scan.integrated_lufs),
+                sample_peak_dbfs: scan.sample_peak_dbfs,
+                clipped_samples: scan.clipped_samples,
+                clip_events: scan.clip_events,
+                duration_sec: scan.duration_sec,
+            },
+            waveform,
+            waveform_buckets: buckets,
+            output: loaded.output,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn start_telemetry(app: AppHandle, shared: SharedTelemetry) {
+    std::thread::Builder::new()
+        .name("veliq-telemetry".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(33));
+            let t: Shared = match shared.lock() {
+                Ok(mut s) => s.drain(),
+                Err(_) => continue,
+            };
+            let n = t.frames.max(1) as f64;
+            let ev = TelemetryEvent {
+                meter: [
+                    t.peak[0],
+                    t.peak[1],
+                    (t.sq[0] / n) as f32,
+                    (t.sq[1] / n) as f32,
+                    (t.abs[0] / n) as f32,
+                    (t.abs[1] / n) as f32,
+                    t.min_gain,
+                    t.frames as f32,
+                ],
+                spectrum: t.column_fresh.then(|| {
+                    t.column[..t.column_len]
+                        .iter()
+                        .map(|v| (v.clamp(-300.0, 50.0) * 10.0).round() as i16)
+                        .collect()
+                }),
+                position: t.position,
+                playing: t.playing,
+                ended: t.ended,
+                latency_samples: t.latency,
+                overruns: t.overruns,
+                worst_callback_ratio: t.worst_callback_ratio,
+            };
+            if app.emit("veliq://telemetry", ev).is_err() {
+                break;
+            }
+        })
+        .expect("spawn telemetry thread");
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let shared: SharedTelemetry = Arc::new(Mutex::new(Shared::default()));
+            let handle = app.handle().clone();
+            let route_handle = handle.clone();
+            let ctl = output::spawn(
+                shared.clone(),
+                Box::new(move |info: OutputInfo| {
+                    let _ = route_handle.emit("veliq://route", info);
+                }),
+            );
+            let route_ctl = Mutex::new(ctl.clone());
+            platform::start_route_listener(Box::new(move || {
+                if let Ok(tx) = route_ctl.lock() {
+                    let _ = tx.send(Ctl::RouteChanged);
+                }
+            }));
+            start_telemetry(handle, shared);
+            app.manage(AppState {
+                ctl: Mutex::new(ctl),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            native_info,
+            engine_cmd,
+            set_output,
+            set_hw_volume,
+            load_track
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building VELIQ")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Give exclusive access back to the system before quitting.
+                if let Some(state) = app.try_state::<AppState>() {
+                    let _ = state.send(Ctl::Shutdown);
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+        });
+}

@@ -1,0 +1,454 @@
+import { DelayLine } from '../dsp/delayLine';
+import { SpectrumAnalyzer } from '../dsp/spectrumAnalyzer';
+import { ToneControl, TONE_FLAT, type ToneSettings } from '../dsp/toneControl';
+import { ParametricEq, type EqBand } from '../dsp/parametricEq';
+import { Crossfeed, type CrossfeedLevel } from '../dsp/crossfeed';
+import { TruePeakLimiter } from '../dsp/truePeakLimiter';
+import { dbToGain } from '../dsp/units';
+import { METER_STRIDE, MF } from '../telemetry/meterBallistics';
+import { buildLatency } from './latency';
+import type { AbMode, EngineCoreConfig, LatencyBreakdown } from './protocol';
+
+export interface TelemetrySink {
+  meter(frame: Float32Array): void;
+  /** The processed path's latency changed (a look-ahead stage was switched in or out). */
+  latency?(l: LatencyBreakdown): void;
+  spectrum(column: Float32Array): void;
+  transport(positionSamples: number, playing: boolean): void;
+  ended(): void;
+}
+
+type Pending =
+  | { kind: 'none' }
+  | { kind: 'pause' }
+  | { kind: 'jump'; to: number }
+  /** Natural end of the track: fade the last few ms, then report `ended`. */
+  | { kind: 'end' }
+  /** A new track arrived while audio was sounding: fade out first, then swap. */
+  | { kind: 'load'; channels: Float32Array[]; resume: boolean; startPos: number };
+
+export const OUTPUT_CHANNELS = 2;
+
+/**
+ * The real-time engine, as a pure class. The AudioWorklet is a thin wrapper
+ * around this, and Vitest drives it directly — so the tests exercise exactly
+ * the code that runs on the audio thread.
+ *
+ * Signal flow per sample (a deliberately short, clean path):
+ *   source (sample-accurate read, start/seek ramp)
+ *     ├─ processed path: volume → tone → parametric EQ (each bypassed exactly when flat) → normalize gain
+ *     │    → True-Peak Limiter (safety net; normalize never pushes into it)
+ *     └─ raw path: volume → level-match gain → DelayLine(limiter latency)
+ *   → linear A/B crossfade → output + meters + spectrum analysis
+ *
+ * With tone flat, normalize at 0 dB, volume at 0 dB and nothing over the
+ * ceiling, the processed path passes every sample through unchanged.
+ *
+ * Because both paths always run and the raw path is delayed by exactly the
+ * processed path's latency, A/B switching has no timing shift; the crossfade
+ * removes the waveform discontinuity. The limiter's look-ahead only adds
+ * latency while it is on; switching it re-sizes the Raw delay during a short
+ * dip (fade out, swap at silence, refill, fade in): no click.
+ */
+export class EngineCore {
+  readonly sampleRate: number;
+  private source: Float32Array[] = [];
+  private length = 0;
+  private pos = 0;
+  private playing = false;
+  private loopA = 0;
+  private loopB = 0;
+  private loopOn = false;
+
+  /** Integer ramp position 0..declickSamples (exact, so seeks are sample-accurate). */
+  private declick = 0;
+  private declickTarget = 0;
+  private readonly declickSamples: number;
+  private pending: Pending = { kind: 'none' };
+  private visualsActive = true;
+
+  private volume = 1;
+  private volumeTarget = 1;
+  private readonly volumeCoef: number;
+
+  private mix = 1; // 1 = processed, 0 = raw
+  private mixTarget = 1;
+  private readonly mixStep: number;
+
+  private readonly tone: ToneControl;
+  private readonly eq: ParametricEq;
+  private readonly crossfeed: Crossfeed;
+  private gain = 1;
+  private gainTarget = 1;
+  private rawGain = 1;
+  private rawGainTarget = 1;
+  private readonly limiter: TruePeakLimiter;
+  private readonly rawDelay: DelayLine[];
+  private analyzer: SpectrumAnalyzer | null;
+  private readonly hopFraction: number;
+  private readonly frame = new Float64Array(OUTPUT_CHANNELS);
+  private readonly meterFrame = new Float32Array(METER_STRIDE);
+  private mono = new Float32Array(128);
+  latency: LatencyBreakdown;
+  /** Look-ahead stages currently in the path, and the layout the settings ask for. */
+  private layout = { limiter: true };
+  private wanted = { limiter: true };
+  /** Layout-change dip: 0 = idle, −1 = fading out, +1 = fading in; position in samples. */
+  private xfDir = 0;
+  private xfPos = 0;
+  private readonly xfLen: number;
+
+  constructor(cfg: EngineCoreConfig, private readonly sink: TelemetrySink) {
+    this.sampleRate = cfg.sampleRate;
+    this.declickSamples = Math.max(1, Math.round((cfg.declickMs / 1000) * cfg.sampleRate));
+    this.mixStep = 1 / Math.max(1, Math.round((cfg.crossfadeMs / 1000) * cfg.sampleRate));
+    this.volumeCoef = 1 - Math.exp(-1 / (0.01 * cfg.sampleRate));
+    this.limiter = new TruePeakLimiter({
+      sampleRate: cfg.sampleRate,
+      channels: OUTPUT_CHANNELS,
+      ceilingDbtp: cfg.limiter.ceilingDbtp,
+      lookaheadMs: cfg.limiter.lookaheadMs,
+      releaseMs: cfg.limiter.releaseMs,
+      oversample: cfg.limiter.oversample,
+    });
+    this.limiter.enabled = true; // in the path only while switched on (see layout)
+    this.layout.limiter = this.wanted.limiter = cfg.limiter.enabled;
+    this.xfLen = Math.max(1, Math.round(0.006 * cfg.sampleRate));
+    this.tone = new ToneControl(cfg.sampleRate);
+    this.eq = new ParametricEq(cfg.sampleRate);
+    this.crossfeed = new Crossfeed(cfg.sampleRate);
+    this.tone.set(TONE_FLAT);
+    this.latency = this.computeLatency();
+    const maxDelay = this.limiter.latencySamples;
+    this.rawDelay = Array.from({ length: OUTPUT_CHANNELS }, () => new DelayLine(this.latency.totalSamples, maxDelay));
+    this.hopFraction = cfg.hopFraction;
+    this.analyzer = cfg.analyzeSpectrum ? new SpectrumAnalyzer(cfg.fftSize, Math.round(cfg.fftSize * cfg.hopFraction)) : null;
+  }
+
+  // ---- commands -----------------------------------------------------------
+
+  load(channels: Float32Array[]): void {
+    // Swapping the buffer under a sounding output is a hard step (a pop or a
+    // burst of rattle between songs). Ramp down first, swap at silence.
+    if (this.playing && this.declick > 0) {
+      this.pending = { kind: 'load', channels, resume: false, startPos: 0 };
+      this.declickTarget = 0;
+      return;
+    }
+    this.swapSource(channels);
+  }
+
+  private swapSource(channels: Float32Array[]): void {
+    this.source = channels;
+    this.length = channels[0]?.length ?? 0;
+    this.pos = 0;
+    this.playing = false;
+    this.declick = 0;
+    this.declickTarget = 0;
+    this.pending = { kind: 'none' };
+    this.loopOn = false;
+  }
+
+  play(): void {
+    if (this.pending.kind === 'load') {
+      this.pending.resume = true;
+      return;
+    }
+    if (this.length === 0) return;
+    if (this.pos >= this.length) this.pos = this.loopOn ? this.loopA : 0;
+    this.playing = true;
+    this.pending = { kind: 'none' };
+    this.declickTarget = this.declickSamples;
+  }
+
+  pause(): void {
+    if (this.pending.kind === 'load') {
+      this.pending.resume = false;
+      return;
+    }
+    if (!this.playing) return;
+    this.pending = { kind: 'pause' };
+    this.declickTarget = 0;
+  }
+
+  seek(sample: number): void {
+    if (this.pending.kind === 'load') {
+      this.pending.startPos = Math.max(0, Math.round(sample));
+      return;
+    }
+    const to = Math.max(0, Math.min(this.length, Math.round(sample)));
+    if (this.playing && this.declick > 0) {
+      this.pending = { kind: 'jump', to };
+      this.declickTarget = 0;
+    } else {
+      this.pos = to;
+    }
+  }
+
+  setLoop(a: number, b: number, enabled: boolean): void {
+    this.loopA = Math.max(0, Math.min(this.length, Math.round(Math.min(a, b))));
+    this.loopB = Math.max(0, Math.min(this.length, Math.round(Math.max(a, b))));
+    this.loopOn = enabled && this.loopB - this.loopA > this.declickSamples * 4;
+  }
+
+  setAb(mode: AbMode): void {
+    this.mixTarget = mode === 'processed' ? 1 : 0;
+  }
+
+  setVolumeDb(db: number): void {
+    this.volumeTarget = dbToGain(db);
+  }
+
+  setLimiter(enabled: boolean, ceilingDbtp: number): void {
+    this.limiter.setCeilingDb(ceilingDbtp);
+    this.want({ limiter: enabled });
+  }
+
+  private computeLatency(): LatencyBreakdown {
+    const L = this.layout;
+    return buildLatency([
+      { id: 'tone', samples: 0 },
+      { id: 'eq', samples: 0 },
+      { id: 'normalize', samples: 0 },
+      ...(L.limiter ? [{ id: 'truePeakLimiter' as const, samples: this.limiter.latencySamples }] : []),
+    ]);
+  }
+
+  /** Request a layout change; applied immediately when silent, otherwise via a short dip. */
+  private want(p: Partial<EngineCore['wanted']>): void {
+    this.wanted = { ...this.wanted, ...p };
+    if (this.layoutMatches()) return;
+    if (!this.playing || this.declick === 0) this.applyLayout();
+    else if (this.xfDir === 0) {
+      this.xfDir = -1;
+      this.xfPos = this.xfLen;
+    }
+  }
+
+  private layoutMatches(): boolean {
+    const w = this.wanted;
+    const l = this.layout;
+    return (Object.keys(w) as (keyof typeof w)[]).every((k) => w[k] === l[k]);
+  }
+
+  private applyLayout(): void {
+    const w = this.wanted;
+    const l = this.layout;
+    if (w.limiter && !l.limiter) this.limiter.reset();
+    this.layout = { ...w };
+    this.latency = this.computeLatency();
+    for (const d of this.rawDelay) d.setDelay(this.latency.totalSamples);
+    this.sink.latency?.(this.latency);
+  }
+
+  /** Headphone crossfeed (crossfaded in). */
+  setCrossfeed(level: CrossfeedLevel): void {
+    this.crossfeed.set(level);
+  }
+
+  /** Parametric EQ (crossfaded in; minimum phase, no latency). */
+  setEq(bands: readonly EqBand[], preampDb: number): void {
+    this.eq.set(bands, preampDb);
+  }
+
+  setTone(t: ToneSettings): void {
+    this.tone.set(t);
+  }
+
+  /** Processed-path gain in dB (loudness normalization); smoothed like volume. */
+  setGainDb(db: number): void {
+    this.gainTarget = dbToGain(Math.max(-24, Math.min(12, db)));
+  }
+
+  /** Raw-path gain for level-matched A/B. */
+  setRawGainDb(db: number): void {
+    this.rawGainTarget = dbToGain(Math.max(-30, Math.min(12, db)));
+  }
+
+  /** Visualizer analysis only — never changes what you hear. */
+  setVisualsActive(on: boolean): void {
+    this.visualsActive = on;
+  }
+
+  setFftSize(size: number): void {
+    if (this.analyzer) this.analyzer = new SpectrumAnalyzer(size, Math.round(size * this.hopFraction));
+  }
+
+  /** Test hook: jump volume smoothing to target. */
+  snapVolume(): void {
+    this.volume = this.volumeTarget;
+    this.gain = this.gainTarget;
+    this.rawGain = this.rawGainTarget;
+  }
+
+  get positionSamples(): number {
+    return this.pos;
+  }
+
+  get isPlaying(): boolean {
+    return this.playing;
+  }
+
+  get abMix(): number {
+    return this.mix;
+  }
+
+  // ---- render -------------------------------------------------------------
+
+  render(out: Float32Array[], frames: number): void {
+    const outL = out[0];
+    const outR = out[1] ?? out[0];
+    let src0 = this.source[0];
+    let src1 = this.source[1] ?? src0;
+    const frame = this.frame;
+    let peakL = 0;
+    let peakR = 0;
+    let sqL = 0;
+    let sqR = 0;
+    let absL = 0;
+    let absR = 0;
+    if (this.mono.length < frames) this.mono = new Float32Array(frames);
+
+    for (let i = 0; i < frames; i++) {
+      // --- source with declick ramp
+      let l = 0;
+      let r = 0;
+      if (this.playing) {
+        if (this.declick < this.declickTarget) this.declick++;
+        else if (this.declick > this.declickTarget) this.declick--;
+
+        if (this.pos < this.length) {
+          const g = this.declick / this.declickSamples;
+          l = src0[this.pos] * g;
+          r = src1[this.pos] * g;
+          this.pos++;
+        }
+
+        if (this.declick === 0 && this.declickTarget === 0) {
+          this.applyPending();
+          // A deferred load may have swapped the buffers mid-block.
+          src0 = this.source[0];
+          src1 = this.source[1] ?? src0;
+        }
+        else if (this.loopOn && this.pending.kind === 'none' && this.pos >= this.loopB - this.declickSamples) {
+          this.pending = { kind: 'jump', to: this.loopA };
+          this.declickTarget = 0;
+        } else if (!this.loopOn && this.pending.kind === 'none' && this.pos >= this.length - this.declickSamples) {
+          // Fade the final few ms instead of stepping from the last sample to 0.
+          this.pending = { kind: 'end' };
+          this.declickTarget = 0;
+        } else if (this.pos >= this.length && !this.loopOn && this.pending.kind === 'none') {
+          this.playing = false;
+          this.declick = 0;
+          this.declickTarget = 0;
+          this.sink.ended();
+        }
+      }
+
+      // --- master volume (one-pole smoothing, zipper-free)
+      this.volume += (this.volumeTarget - this.volume) * this.volumeCoef;
+      l *= this.volume;
+      r *= this.volume;
+
+      // --- raw path (latency-compensated; optional level-match gain)
+      this.rawGain += (this.rawGainTarget - this.rawGain) * this.volumeCoef;
+      if (Math.abs(this.rawGainTarget - this.rawGain) < 1e-9) this.rawGain = this.rawGainTarget;
+      const rawL = this.rawDelay[0].tick(this.rawGain === 1 ? l : l * this.rawGain);
+      const rawR = this.rawDelay[1].tick(this.rawGain === 1 ? r : r * this.rawGain);
+
+      // --- processed path: (volume, applied above) → tone/balance → normalize gain → True-Peak Limiter (last)
+      frame[0] = l;
+      frame[1] = r;
+      if (!this.tone.isFlat) this.tone.processFrame(frame);
+      if (!this.eq.isBypassed) this.eq.processFrame(frame);
+      if (!this.crossfeed.isBypassed) this.crossfeed.processFrame(frame);
+      this.gain += (this.gainTarget - this.gain) * this.volumeCoef;
+      if (Math.abs(this.gainTarget - this.gain) < 1e-9) this.gain = this.gainTarget;
+      if (this.gain !== 1) {
+        frame[0] *= this.gain;
+        frame[1] *= this.gain;
+      }
+      if (this.layout.limiter) this.limiter.processFrame(frame);
+
+      // --- A/B crossfade
+      if (this.mix < this.mixTarget) this.mix = Math.min(this.mixTarget, this.mix + this.mixStep);
+      else if (this.mix > this.mixTarget) this.mix = Math.max(this.mixTarget, this.mix - this.mixStep);
+      // Settled on one side, pass that path's samples through exactly (a + (b − a)·1 is not always b in float).
+      const m = this.mix;
+      let yL = m === 1 ? frame[0] : m === 0 ? rawL : rawL + (frame[0] - rawL) * m;
+      let yR = m === 1 ? frame[1] : m === 0 ? rawR : rawR + (frame[1] - rawR) * m;
+
+      // --- layout-change dip (look-ahead stage switched in/out)
+      if (this.xfDir !== 0) {
+        const g = this.xfPos <= 0 ? 0 : this.xfPos / this.xfLen;
+        yL *= g;
+        yR *= g;
+        if (this.xfDir < 0) {
+          if (--this.xfPos <= 0) {
+            this.applyLayout();
+            this.xfDir = 1;
+            // stay silent until the re-sized delays are refilled with audio, then fade in
+            this.xfPos = -this.latency.totalSamples;
+          }
+        } else if (++this.xfPos >= this.xfLen) {
+          this.xfDir = 0;
+          // a change requested during this dip's fade-in gets its own dip now
+          if (!this.layoutMatches()) {
+            this.xfDir = -1;
+            this.xfPos = this.xfLen;
+          }
+        }
+      }
+      outL[i] = yL;
+      if (outR !== outL) outR[i] = yR;
+
+      // --- metering
+      const aL = Math.abs(yL);
+      const aR = Math.abs(yR);
+      if (aL > peakL) peakL = aL;
+      if (aR > peakR) peakR = aR;
+      sqL += yL * yL;
+      sqR += yR * yR;
+      absL += aL;
+      absR += aR;
+      this.mono[i] = 0.5 * (yL + yR);
+    }
+
+    const mf = this.meterFrame;
+    mf[MF.peakL] = peakL;
+    mf[MF.peakR] = peakR;
+    mf[MF.msL] = sqL / frames;
+    mf[MF.msR] = sqR / frames;
+    mf[MF.absL] = absL / frames;
+    mf[MF.absR] = absR / frames;
+    mf[MF.gain] = this.layout.limiter ? this.limiter.readGainReduction() : 1;
+    mf[MF.frames] = frames;
+    this.sink.meter(mf);
+    if (this.analyzer && this.visualsActive) this.analyzer.push(this.mono.subarray(0, frames), (col) => this.sink.spectrum(col));
+    this.sink.transport(this.pos, this.playing);
+  }
+
+  private applyPending(): void {
+    const p = this.pending;
+    this.pending = { kind: 'none' };
+    if (p.kind === 'pause') {
+      this.playing = false;
+    } else if (p.kind === 'jump') {
+      this.pos = p.to;
+      this.declickTarget = this.declickSamples;
+    } else if (p.kind === 'end') {
+      this.playing = false;
+      this.pos = this.length;
+      this.sink.ended();
+    } else if (p.kind === 'load') {
+      this.swapSource(p.channels);
+      this.pos = Math.min(this.length, p.startPos);
+      if (p.resume && this.length > 0) {
+        this.playing = true;
+        this.declickTarget = this.declickSamples;
+      }
+    } else {
+      this.playing = false;
+    }
+  }
+}
