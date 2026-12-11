@@ -15,6 +15,7 @@ class TelemetryHub {
   private spectra = new Set<SpectrumListener>();
   private outputAnalysis = new Set<(frame: OutputAnalysisFrame) => void>();
   private analysisEngine: ReturnType<typeof peekEngine> = null;
+  private spectrumEngine: ReturnType<typeof peekEngine> = null;
   private frames = new Set<FrameListener>();
   private raf = 0;
   private last = 0;
@@ -29,7 +30,13 @@ class TelemetryHub {
   onSpectrum(l: SpectrumListener): () => void {
     this.spectra.add(l);
     this.ensure();
-    return () => this.spectra.delete(l);
+    return () => {
+      this.spectra.delete(l);
+      if (this.spectra.size === 0) {
+        this.spectrumEngine?.setSpectrumActive?.(false);
+        this.spectrumEngine = null;
+      }
+    };
   }
 
   onOutputAnalysis(listener: (frame: OutputAnalysisFrame) => void): () => void {
@@ -69,6 +76,11 @@ class TelemetryHub {
       this.analysisEngine?.setOutputAnalysis?.(false);
       this.analysisEngine = engine;
       engine?.setOutputAnalysis?.(true);
+    }
+    if (this.spectra.size && engine !== this.spectrumEngine) {
+      this.spectrumEngine?.setSpectrumActive?.(false);
+      this.spectrumEngine = engine;
+      engine?.setSpectrumActive?.(true);
     }
     if (engine) {
       const t = engine.telemetry();

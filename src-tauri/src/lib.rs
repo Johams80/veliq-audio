@@ -11,8 +11,9 @@ mod output;
 mod platform;
 mod telemetry;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -23,8 +24,47 @@ use veliq_core::Track;
 use output::{Ctl, EngineCmd, OutputInfo};
 use telemetry::{Shared, SharedTelemetry};
 
+struct AnalysisJob {
+    gen: u64,
+    track_id: u64,
+    track: Arc<Track>,
+    true_peak_dbtp: f64,
+}
+
+struct AnalysisQueue {
+    latest_gen: AtomicU64,
+    pending: Mutex<Option<AnalysisJob>>,
+    cv: Condvar,
+}
+
+impl AnalysisQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            latest_gen: AtomicU64::new(0),
+            pending: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn next_gen(&self) -> u64 {
+        let g = self.latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        g
+    }
+
+    fn submit(&self, job: AnalysisJob) {
+        if self.latest_gen.load(Ordering::Acquire) != job.gen {
+            return;
+        }
+        if let Ok(mut slot) = self.pending.lock() {
+            *slot = Some(job);
+            self.cv.notify_one();
+        }
+    }
+}
+
 struct AppState {
     ctl: Mutex<Sender<Ctl>>,
+    analysis: Arc<AnalysisQueue>,
 }
 
 impl AppState {
@@ -162,7 +202,6 @@ async fn set_output(
 /// Body: the raw file bytes. Headers: x-track-id, x-ext (file extension hint), x-buckets.
 #[tauri::command]
 async fn load_track(
-    app: AppHandle,
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<LoadReply, String> {
@@ -183,7 +222,8 @@ async fn load_track(
         .unwrap_or(0)
         .min(15_000);
     let ctl = state.ctl.lock().map_err(|_| "engine unavailable")?.clone();
-
+    let analysis = state.analysis.clone();
+    let gen = analysis.next_gen();
     tauri::async_runtime::spawn_blocking(move || -> Result<LoadReply, String> {
         let d = decode::decode(bytes, ext.as_deref())?;
         let views: Vec<&[f32]> = d.channels.iter().map(|c| c.as_slice()).collect();
@@ -195,7 +235,6 @@ async fn load_track(
             channels: d.channels,
             sample_rate: d.sample_rate,
         });
-
         let (tx, rx) = mpsc::channel();
         ctl.send(Ctl::Load {
             track: track.clone(),
@@ -207,24 +246,12 @@ async fn load_track(
             .recv_timeout(Duration::from_secs(60))
             .map_err(|_| "output did not answer")??;
 
-        // Full analysis (true peak, LRA) in the background; the UI gets it as an event.
-        let app2 = app.clone();
-        std::thread::spawn(move || {
-            let views: Vec<&[f32]> = track.channels.iter().map(|c| c.as_slice()).collect();
-            let r = analyze_with_peak(&views, track.sample_rate as f64, Some(scan.true_peak_dbtp));
-            let _ = app2.emit(
-                "veliq://analysis",
-                AnalysisEvent {
-                    track_id,
-                    integrated_lufs: finite(r.integrated_lufs),
-                    loudness_range_lu: r.loudness_range_lu,
-                    sample_peak_dbfs: r.sample_peak_dbfs,
-                    true_peak_dbtp: r.true_peak_dbtp,
-                    rms_dbfs: r.rms_dbfs,
-                    crest_factor_db: r.crest_factor_db,
-                    duration_sec: r.duration_sec,
-                },
-            );
+        // Full analysis (true peak, LRA) on a single background worker; skipped if a newer track started loading.
+        analysis.submit(AnalysisJob {
+            gen,
+            track_id,
+            track,
+            true_peak_dbtp: scan.true_peak_dbtp,
         });
 
         Ok(LoadReply {
@@ -252,55 +279,101 @@ async fn load_track(
     .map_err(|e| e.to_string())?
 }
 
+fn start_analysis_worker(app: AppHandle, queue: Arc<AnalysisQueue>) {
+    std::thread::Builder::new()
+        .name("veliq-analysis".into())
+        .spawn(move || loop {
+            let job = {
+                let Ok(mut guard) = queue.pending.lock() else {
+                    break;
+                };
+                loop {
+                    if let Some(j) = guard.take() {
+                        break j;
+                    }
+                    let Ok(next) = queue.cv.wait(guard) else {
+                        return;
+                    };
+                    guard = next;
+                }
+            };
+            if queue.latest_gen.load(Ordering::Acquire) != job.gen {
+                continue;
+            }
+            let views: Vec<&[f32]> = job.track.channels.iter().map(|c| c.as_slice()).collect();
+            let r = analyze_with_peak(&views, job.track.sample_rate as f64, Some(job.true_peak_dbtp));
+            if queue.latest_gen.load(Ordering::Acquire) != job.gen {
+                continue;
+            }
+            let _ = app.emit(
+                "veliq://analysis",
+                AnalysisEvent {
+                    track_id: job.track_id,
+                    integrated_lufs: finite(r.integrated_lufs),
+                    loudness_range_lu: r.loudness_range_lu,
+                    sample_peak_dbfs: r.sample_peak_dbfs,
+                    true_peak_dbtp: r.true_peak_dbtp,
+                    rms_dbfs: r.rms_dbfs,
+                    crest_factor_db: r.crest_factor_db,
+                    duration_sec: r.duration_sec,
+                },
+            );
+        })
+        .expect("spawn analysis worker");
+}
+
 fn start_telemetry(app: AppHandle, shared: SharedTelemetry) {
     std::thread::Builder::new()
         .name("veliq-telemetry".into())
-        .spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(33));
-            let t: Shared = match shared.lock() {
-                Ok(mut s) => s.drain(),
-                Err(_) => continue,
-            };
-            let n = t.frames.max(1) as f64;
-            let ev = TelemetryEvent {
-                meter: [
-                    t.peak[0],
-                    t.peak[1],
-                    (t.sq[0] / n) as f32,
-                    (t.sq[1] / n) as f32,
-                    (t.abs[0] / n) as f32,
-                    (t.abs[1] / n) as f32,
-                    t.min_gain,
-                    t.frames as f32,
-                ],
-                spectrum: t.column_fresh.then(|| {
-                    t.column[..t.column_len]
-                        .iter()
-                        .map(|v| (v.clamp(-300.0, 50.0) * 10.0).round() as i16)
-                        .collect()
-                }),
-                output_analysis: t.output_analysis.map(|f| {
-                    let n = f.frames as f64;
-                    OutputAnalysisEvent {
-                        sample_rate: f.sample_rate,
-                        frames: f.frames,
-                        weighted_power: f.weighted / n,
-                        left_power: f.left / n,
-                        right_power: f.right / n,
-                        cross_power: f.cross / n,
-                        peak: f.peak,
-                        samples: f.samples[..f.sample_count].to_vec(),
-                    }
-                }),
-                position: t.position,
-                playing: t.playing,
-                ended: t.ended,
-                latency_samples: t.latency,
-                overruns: t.overruns,
-                worst_callback_ratio: t.worst_callback_ratio,
-            };
-            if app.emit("veliq://telemetry", ev).is_err() {
-                break;
+        .spawn(move || {
+            let mut t = Shared::default();
+            loop {
+                std::thread::sleep(Duration::from_millis(33));
+                match shared.lock() {
+                    Ok(mut s) => s.drain_into(&mut t),
+                    Err(_) => continue,
+                }
+                let n = t.frames.max(1) as f64;
+                let ev = TelemetryEvent {
+                    meter: [
+                        t.peak[0],
+                        t.peak[1],
+                        (t.sq[0] / n) as f32,
+                        (t.sq[1] / n) as f32,
+                        (t.abs[0] / n) as f32,
+                        (t.abs[1] / n) as f32,
+                        t.min_gain,
+                        t.frames as f32,
+                    ],
+                    spectrum: t.column_fresh.then(|| {
+                        t.column[..t.column_len]
+                            .iter()
+                            .map(|v| (v.clamp(-300.0, 50.0) * 10.0).round() as i16)
+                            .collect()
+                    }),
+                    output_analysis: t.output_analysis.take().map(|f| {
+                        let n = f.frames as f64;
+                        OutputAnalysisEvent {
+                            sample_rate: f.sample_rate,
+                            frames: f.frames,
+                            weighted_power: f.weighted / n,
+                            left_power: f.left / n,
+                            right_power: f.right / n,
+                            cross_power: f.cross / n,
+                            peak: f.peak,
+                            samples: f.samples[..f.sample_count].to_vec(),
+                        }
+                    }),
+                    position: t.position,
+                    playing: t.playing,
+                    ended: t.ended,
+                    latency_samples: t.latency,
+                    overruns: t.overruns,
+                    worst_callback_ratio: t.worst_callback_ratio,
+                };
+                if app.emit("veliq://telemetry", ev).is_err() {
+                    break;
+                }
             }
         })
         .expect("spawn telemetry thread");
@@ -325,9 +398,12 @@ pub fn run() {
                     let _ = tx.send(Ctl::RouteChanged);
                 }
             }));
+            let analysis = AnalysisQueue::new();
+            start_analysis_worker(handle.clone(), analysis.clone());
             start_telemetry(handle, shared);
             app.manage(AppState {
                 ctl: Mutex::new(ctl),
+                analysis,
             });
             Ok(())
         })

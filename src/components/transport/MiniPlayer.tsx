@@ -1,5 +1,5 @@
 import { useEngineStore } from '../../state/engine.store';
-import { useLibraryStore } from '../../state/library.store';
+import { getLibraryIndex, useLibraryStore } from '../../state/library.store';
 import { toggleMiniPlayer } from '../../platform/screenMode.web';
 import { FavoriteButton, Icon, ICONS, PlaybackButtons, qualityText, VolumeControl } from './PlaybackControls';
 import { SeekBar } from './SeekBar';
@@ -13,7 +13,7 @@ export function MiniPlayer() {
   const status = useEngineStore((s) => s.status);
   const seek = useEngineStore((s) => s.seek);
   const error = useEngineStore((s) => s.error);
-  const currentKey = useLibraryStore((s) => s.items.find((i) => i.id === s.currentId)?.key ?? null);
+  const currentKey = useLibraryStore((s) => (s.currentId ? getLibraryIndex(s.items).byId.get(s.currentId)?.key ?? null : null));
   const title = track ? (track.metadata.title ?? track.fileName.replace(/\.[^.]+$/, '')) : status === 'loading' ? 'Loading…' : 'Nothing playing';
   const sub = track ? `${track.metadata.artist ?? 'Unknown artist'} · ${qualityText(track.metadata)}` : 'Open the full player to import music';
 

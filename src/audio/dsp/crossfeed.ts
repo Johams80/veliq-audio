@@ -1,6 +1,8 @@
 /**
- * Headphone crossfeed (Bauer stereophonic-to-binaural, the bs2b design). Same design as the
- * native engine (src-tauri/core/src/crossfeed.rs). Off = skipped (bit-exact); level changes
+ * Headphone crossfeed (bs2b — Bauer stereophonic-to-binaural): mixes a little of each
+ * channel, low-passed, into the opposite ear with a gentle high-shelf cut on the direct path,
+ * matching a pair of speakers at ±30° without colouring mono material (same design as
+ * src-tauri/core/src/crossfeed.rs). Off = skipped (bit-exact); level changes
  * crossfade over 20 ms.
  */
 export type CrossfeedLevel = 0 | 1 | 2 | 3;
@@ -26,7 +28,11 @@ interface Bs2b {
   asis: [number, number];
 }
 
-function design(fcut: number, feedDb: number, fs: number): Bs2b {
+function emptyBs2b(): Bs2b {
+  return { a0lo: 0, b1lo: 0, a0hi: 1, a1hi: 0, b1hi: 0, lo: [0, 0], hi: [0, 0], asis: [0, 0] };
+}
+
+function designInto(out: Bs2b, fcut: number, feedDb: number, fs: number, from: Bs2b | null): void {
   const gbLo = (feedDb * -5) / 6 - 3;
   const gbHi = feedDb / 6 - 3;
   const gLo = Math.pow(10, gbLo / 20);
@@ -34,10 +40,21 @@ function design(fcut: number, feedDb: number, fs: number): Bs2b {
   const fcHi = fcut * Math.pow(2, (gbLo - 20 * Math.log10(gHi)) / 12);
   const g = 1 / (1 - gHi + gLo);
   let x = Math.exp((-2 * Math.PI * fcut) / fs);
-  const b1lo = x;
-  const a0lo = gLo * (1 - x) * g;
+  out.b1lo = x;
+  out.a0lo = gLo * (1 - x) * g;
   x = Math.exp((-2 * Math.PI * fcHi) / fs);
-  return { a0lo, b1lo, a0hi: (1 - gHi * (1 - x)) * g, a1hi: -x * g, b1hi: x, lo: [0, 0], hi: [0, 0], asis: [0, 0] };
+  out.a0hi = (1 - gHi * (1 - x)) * g;
+  out.a1hi = -x * g;
+  out.b1hi = x;
+  if (from && from !== out) {
+    out.lo[0] = from.lo[0]; out.lo[1] = from.lo[1];
+    out.hi[0] = from.hi[0]; out.hi[1] = from.hi[1];
+    out.asis[0] = from.asis[0]; out.asis[1] = from.asis[1];
+  } else if (!from) {
+    out.lo[0] = out.lo[1] = 0;
+    out.hi[0] = out.hi[1] = 0;
+    out.asis[0] = out.asis[1] = 0;
+  }
 }
 
 function step(c: Bs2b, l: number, r: number, out: Float64Array): void {
@@ -53,6 +70,8 @@ function step(c: Bs2b, l: number, r: number, out: Float64Array): void {
 
 export class Crossfeed {
   private readonly fs: number;
+  private readonly slotA: Bs2b = emptyBs2b();
+  private readonly slotB: Bs2b = emptyBs2b();
   private cur: Bs2b | null = null;
   private next: Bs2b | null = null;
   private fading = false;
@@ -71,12 +90,11 @@ export class Crossfeed {
     if (level === this.level) return;
     this.level = level;
     const p = PARAMS[level];
-    const next = p ? design(p[0], p[1], this.fs) : null;
     const from = this.fading ? this.next : this.cur;
-    if (next && from) {
-      next.lo = [...from.lo];
-      next.hi = [...from.hi];
-      next.asis = [...from.asis];
+    let next: Bs2b | null = null;
+    if (p) {
+      next = this.cur === this.slotA ? this.slotB : this.slotA;
+      designInto(next, p[0], p[1], this.fs, from);
     }
     if (!this.fading && !this.cur && !next) return;
     this.next = next;

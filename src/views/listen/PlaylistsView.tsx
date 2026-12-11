@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { formatDuration, Icon, ICONS } from '../../components/transport/PlaybackControls';
 import { useEngineStore } from '../../state/engine.store';
-import { useLibraryStore } from '../../state/library.store';
+import { getLibraryIndex, useLibraryStore } from '../../state/library.store';
 import { TrackTable } from './TrackTable';
 
 /**
@@ -17,7 +17,7 @@ export function PlaylistsView() {
   const [openId, setOpenId] = useState<string | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
-  const byKey = new Map(items.map((i) => [i.key, i]));
+  const { byKey } = getLibraryIndex(items);
   const lib = useLibraryStore.getState;
 
   const open = playlists.find((p) => p.id === openId);

@@ -14,7 +14,7 @@ import { clamp } from '../audio/dsp/units';
 import { computeGainStaging, type NormalizeMode } from '../audio/engine/gainStaging';
 import { diagnostics } from '../audio/diagnostics/diagnostics';
 import { nativeOutput, onNativeOutput, type NativeOutputInfo } from '../platform/tauri';
-import { useLibraryStore, type LibraryItem } from './library.store';
+import { getLibraryIndex, useLibraryStore, type LibraryItem } from './library.store';
 import { loadPersisted, savePersisted } from './persist';
 
 export type TransportStatus = 'empty' | 'loading' | 'ready' | 'playing' | 'paused';
@@ -136,10 +136,8 @@ export interface EngineState {
 }
 
 export const NORMALIZE_LIMITS = { minLufs: -24, maxLufs: -8, maxBoostDb: 12, maxCutDb: -24 };
-
 // v2: default normalize target changed to −10 LUFS and ceilings became presets.
 export type UiEqBand = EqBand & { id: number };
-
 /** EQ as saved (no UI ids). */
 export interface SavedEq {
   enabled: boolean;
@@ -206,7 +204,6 @@ const sound = loadPersisted('sound.v2', {
 });
 
 const A = APP_CONFIG.audio;
-
 const EMPTY_STAGING: EngineState['staging'] = {
   levelMatch: true,
   rawGainDb: 0,
@@ -226,7 +223,6 @@ let loadLeadSec = 1.5;
 function noteLoadTime(ms: number): void {
   loadLeadSec = Math.min(8, Math.max(0.5, loadLeadSec * 0.6 + (ms / 1000) * 0.4));
 }
-
 function currentSeconds(): number {
   const t = getEngine().telemetry();
   return t.positionSamples() / t.sampleRate();
@@ -234,7 +230,6 @@ function currentSeconds(): number {
 
 export const useEngineStore = create<EngineState>()((set, get) => {
   const log = (message: string) => set((s) => ({ routeLog: [{ at: Date.now(), message }, ...s.routeLog].slice(0, 50) }));
-
   const pushLoop = () => {
     const { loop } = get();
     if (loop.a !== null && loop.b !== null) getEngine().setLoop(loop.a, loop.b, loop.enabled);
@@ -250,9 +245,19 @@ export const useEngineStore = create<EngineState>()((set, get) => {
     preset: eq.preset,
     presetName: eq.presetName,
   });
-  const persistListening = () => {
+  let listeningTimer: ReturnType<typeof setTimeout> | null = null;
+  let soundTimer: ReturnType<typeof setTimeout> | null = null;
+  const writeListeningNow = () => {
+    if (listeningTimer !== null) {
+      clearTimeout(listeningTimer);
+      listeningTimer = null;
+    }
     const { crossfeed, loudness, userPresets, perDevice, profiles } = get();
     savePersisted('listening.v1', { crossfeed, loudness: { enabled: loudness.enabled, refPhon: loudness.refPhon }, userPresets, perDevice, profiles });
+  };
+  const persistListening = () => {
+    if (listeningTimer !== null) clearTimeout(listeningTimer);
+    listeningTimer = setTimeout(writeListeningNow, 250);
   };
   /** Store the current EQ + crossfeed as this output's profile. */
   const rememberProfile = () => {
@@ -311,7 +316,11 @@ export const useEngineStore = create<EngineState>()((set, get) => {
     applyEq();
   };
 
-  const persistSound = () => {
+  const writeSoundNow = () => {
+    if (soundTimer !== null) {
+      clearTimeout(soundTimer);
+      soundTimer = null;
+    }
     const { tone, eq, normalize, limiterEnabled, ceilingDbtp, staging } = get();
     savePersisted('sound.v2', {
       levelMatch: staging.levelMatch,
@@ -322,6 +331,16 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       ceilingDbtp,
     });
   };
+  const persistSound = () => {
+    if (soundTimer !== null) clearTimeout(soundTimer);
+    soundTimer = setTimeout(writeSoundNow, 250);
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', () => {
+      if (soundTimer !== null) writeSoundNow();
+      if (listeningTimer !== null) writeListeningNow();
+    });
+  }
 
   /** Exclusive output that auto-switching took for an HDMI route (released when the route changes). */
   let autoExclusive = false;
@@ -406,7 +425,9 @@ export const useEngineStore = create<EngineState>()((set, get) => {
     staging: { ...EMPTY_STAGING, levelMatch: sound.levelMatch },
 
     loadItem: async (item, opts) => {
+      const seq = ++loadSeq;
       const crossfadeSec = opts?.crossfadeSec ?? 0;
+      if (crossfadeSec <= 0) crossfadedFrom = null;
       diagnostics.log('track', `open “${item.name}”${crossfadeSec > 0 ? ` (crossfade ${crossfadeSec} s)` : ''}`);
       const engine = getEngine();
       const prev = { analysis: get().analysis, loop: get().loop };
@@ -416,6 +437,7 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       try {
         const started = Date.now();
         const track = await engine.load(item.file, crossfadeSec > 0 ? { crossfadeSec } : undefined);
+        if (seq !== loadSeq) return;
         noteLoadTime(Date.now() - started);
         useLibraryStore.getState().setCurrent(item.id);
         const { tone } = get();
@@ -440,9 +462,10 @@ export const useEngineStore = create<EngineState>()((set, get) => {
         });
         get().applyNormalize(); // staging from the pre-scan is in place before play
       } catch (err) {
+        if (seq !== loadSeq) return;
         // The previous track is still loaded: keep its analysis and loop.
         const keepPlaying = crossfadeSec > 0 && engine.telemetry().isPlaying();
-        set({ status: keepPlaying ? 'playing' : get().track ? 'ready' : 'empty', error: err instanceof Error ? err.message : String(err), ...(get().track ? prev : {}) });
+        set({ status: keepPlaying ? 'playing' : get().track ? (crossfadeSec > 0 ? 'paused' : 'ready') : 'empty', error: err instanceof Error ? err.message : String(err), ...(get().track ? prev : {}) });
       }
     },
     togglePlay: async () => {
@@ -464,6 +487,7 @@ export const useEngineStore = create<EngineState>()((set, get) => {
     },
     seek: (sec) => {
       const d = get().track?.durationSec ?? 0;
+      crossfadedFrom = null;
       getEngine().seek(clamp(sec, 0, d));
     },
     markLoop: (which) => {
@@ -557,7 +581,7 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       if (engine.kind === 'tauri-native') return;
       // Rebuild the audio graph now by reopening the current track where it was.
       const lib = useLibraryStore.getState();
-      const item = lib.items.find((i) => i.id === lib.currentId);
+      const item = lib.currentId ? getLibraryIndex(lib.items).byId.get(lib.currentId) : undefined;
       if (!item || !get().track) return;
       const at = currentSeconds();
       const wasPlaying = get().status === 'playing';
@@ -753,10 +777,11 @@ export function restoreLastTrack(): void {
   if (restoredLastTrack) return;
   restoredLastTrack = true;
   const lib = useLibraryStore.getState();
-  const item = lib.items.find((i) => i.id === lib.currentId);
+  const item = lib.currentId ? getLibraryIndex(lib.items).byId.get(lib.currentId) : undefined;
   if (item && !useEngineStore.getState().track) void useEngineStore.getState().loadItem(item);
 }
 
+let loadSeq = 0;
 let crossfadeInFlight = false;
 let crossfadeTimer: ReturnType<typeof setInterval> | null = null;
 /** Track id the crossfade was already started from, so it fires once per track. */
@@ -793,6 +818,7 @@ function startCrossfadeWatcher(): void {
 export function wireEngineEvents(): void {
   if (wired) return;
   wired = true;
+
   // Native app: keep device/rate/exclusive facts, capabilities and the signal path current.
   onNativeOutput(() => {
     const info = nativeOutput();
@@ -821,7 +847,9 @@ export function wireEngineEvents(): void {
     }
     useEngineStore.getState().refreshCapabilities();
   });
+
   startCrossfadeWatcher();
+
   getEngine().on({
     ended: () => {
       // The crossfade already loading the next track starts it (as a plain start, now that nothing sounds).
@@ -836,7 +864,7 @@ export function wireEngineEvents(): void {
       if (st.track?.id !== analysis.trackId) return;
       useEngineStore.setState({ analysis });
       const lib = useLibraryStore.getState();
-      const cur = lib.items.find((i) => i.id === lib.currentId);
+      const cur = lib.currentId ? getLibraryIndex(lib.items).byId.get(lib.currentId) : undefined;
       if (cur) lib.setLoudness(cur.key, analysis.loudness.integratedLufs);
       // Keep the measurements for the library and leave active playback gain stable.
       if (cur) lib.setTruePeak(cur.key, analysis.loudness.truePeakDbtp);

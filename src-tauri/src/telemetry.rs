@@ -4,7 +4,6 @@
 //! drains it ~30 times a second.
 
 use std::sync::{Arc, Mutex};
-
 use veliq_core::{output_analysis::OutputAnalysisFrame, Sink, METER_STRIDE};
 
 pub const MAX_BINS: usize = 8193;
@@ -52,22 +51,30 @@ impl Default for Shared {
 }
 
 impl Shared {
-    /// Take the accumulated meters (and reset them), keeping transport state.
-    pub fn drain(&mut self) -> Shared {
+    /// Swap the accumulated meters into `spare` in O(1) without cloning `column`,
+    /// keeping transport state and preserving capacity on both buffers.
+    pub fn drain_into(&mut self, spare: &mut Shared) {
         let pending_analysis = self.output_analysis.take();
-        let mut out = self.clone();
-        out.output_analysis = pending_analysis;
+        let position = self.position;
+        let playing = self.playing;
+        let column_len = self.column_len;
+        std::mem::swap(self, spare);
         self.peak = [0.0; 2];
         self.sq = [0.0; 2];
         self.abs = [0.0; 2];
         self.frames = 0;
         self.min_gain = 1.0;
+        self.column_len = 0;
         self.column_fresh = false;
+        self.output_analysis = None;
+        self.position = position;
+        self.playing = playing;
         self.ended = 0;
         self.latency = None;
         self.overruns = 0;
         self.worst_callback_ratio = 0.0;
-        out
+        spare.output_analysis = pending_analysis;
+        spare.column_len = column_len;
     }
 }
 
@@ -158,19 +165,23 @@ impl Sink for CallbackSink {
         l.min_gain = l.min_gain.min(f[6]);
         l.frames += n as u64;
     }
+
     fn latency(&mut self, total: usize) {
         self.local.latency = Some(total);
     }
+
     fn spectrum(&mut self, col: &[f32]) {
         let n = col.len().min(MAX_BINS);
         self.local.column[..n].copy_from_slice(&col[..n]);
         self.local.column_len = n;
         self.local.column_fresh = true;
     }
+
     fn transport(&mut self, position: usize, playing: bool) {
         self.local.position = position;
         self.local.playing = playing;
     }
+
     fn ended(&mut self) {
         self.local.ended += 1;
     }

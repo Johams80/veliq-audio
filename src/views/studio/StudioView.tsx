@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { APP_CONFIG } from '../../config/app.config';
 import { samplesToMs } from '../../audio/engine/latency';
 import { Tabs } from '../../components/shell/Tabs';
@@ -170,7 +171,17 @@ function SpectrogramPanel() {
 }
 
 function WaveformPanel() {
-  const s = useEngineStore();
+  const s = useEngineStore(
+    useShallow((st) => ({
+      track: st.track,
+      analysis: st.analysis,
+      loop: st.loop,
+      markLoop: st.markLoop,
+      toggleLoop: st.toggleLoop,
+      clearLoop: st.clearLoop,
+      seek: st.seek,
+    })),
+  );
   const hasTrack = s.track !== null;
   return (
     <section className="card card--flush analysis__wave">

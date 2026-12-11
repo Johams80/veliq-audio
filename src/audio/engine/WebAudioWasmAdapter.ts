@@ -46,6 +46,10 @@ function describeCommand(cmd: EngineCommand): [string, string] | null {
 const MAX_BINS = Math.max(...APP_CONFIG.audio.fftSizes) / 2 + 1;
 const WAVEFORM_BUCKETS = 4096;
 const QUICK_SCAN_TIMEOUT_MS = 2500;
+let workletModuleUrlPromise: Promise<string> | null = null;
+function getWorkletModuleUrl(): Promise<string> {
+  return workletModuleUrlPromise ??= import('../worklets/engine.worklet.ts?worker&url').then((m) => m.default);
+}
 
 interface Graph {
   ctx: AudioContext;
@@ -75,9 +79,12 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
   private listeners: Partial<EngineEvents>[] = [];
   private worker: Worker | null = null;
   private analysisSeq = 0;
+  private loadSeq = 0;
+  private spectrumActive = false;
   private track: LoadedTrackInfo | null = null;
   private sourceRate: number | null = null;
   private sinkId = 'default';
+
   // Last-known parameters, re-applied when the context is rebuilt for a new sample rate.
   private params = {
     volumeDb: APP_CONFIG.audio.volume.defaultDb as number,
@@ -91,6 +98,7 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     gainDb: 0,
     rawGainDb: 0,
   };
+
   // Fallback (MessagePort) telemetry buffers.
   private outputAnalysis = false;
   private analysisFrames: OutputAnalysisFrame[] = [];
@@ -128,7 +136,8 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
   }
 
   private syncVisibility(): void {
-    this.send({ type: 'visible', visible: document.visibilityState !== 'hidden' });
+    const pageVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+    this.send({ type: 'visible', visible: pageVisible && (this.spectrumActive || this.outputAnalysis) });
   }
 
   /**
@@ -139,10 +148,8 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
    * which is heard as a gap between songs.
    */
   private toEngineBuffer(c: Float32Array): Float32Array {
-    if (!this.shared) return c.slice();
-    const out = new Float32Array(new SharedArrayBuffer(c.length * 4));
-    out.set(c);
-    return out;
+    if (this.shared && typeof SharedArrayBuffer !== 'undefined' && c.buffer instanceof SharedArrayBuffer) return c;
+    return c.slice();
   }
 
   private sendAudio(cmd: EngineCommand, channels: Float32Array[]): void {
@@ -173,13 +180,14 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
       ctx = new AudioContext({ latencyHint });
     }
     // Loaded lazily so the module graph stays importable in non-browser contexts (tests, SSR).
-    const { default: engineWorkletUrl } = await import('../worklets/engine.worklet.ts?worker&url');
+    const engineWorkletUrl = await getWorkletModuleUrl();
     await ctx.audioWorklet.addModule(engineWorkletUrl);
     const node = new AudioWorkletNode(ctx, 'veliq-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
 
     const meterRing = allocateRing(1024, METER_STRIDE, this.shared);
     const spectrumRing = this.shared ? allocateRing(96, MAX_BINS, true) : null;
     const stateBuf = this.shared ? new SharedArrayBuffer(STATE_INTS * 4) : new ArrayBuffer(STATE_INTS * 4);
+
     let analyser: AnalyserNode | null = null;
     if (this.shared) {
       node.connect(ctx.destination);
@@ -279,14 +287,18 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
   }
 
   async load(file: File, opts: LoadOptions = {}): Promise<LoadedTrackInfo> {
+    const seq = ++this.loadSeq;
     const meta = await sniffMetadata(file);
+    if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     const crossfade = (opts.crossfadeSec ?? 0) > 0 && this.graph !== null;
     // A crossfade keeps the current graph (rebuilding it would stop the playing track).
     const graph = crossfade && this.graph ? this.graph : await this.ensureGraph(meta.sampleRate ?? null);
-    const decoded = await decodeFile(file, graph.ctx, meta);
+    if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
+    const decoded = await decodeFile(file, graph.ctx, meta, this.shared);
+    if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     this.sourceRate = meta.sampleRate ?? decoded.decodedRate;
     const frames = decoded.channels[0]?.length ?? 0;
-    // Engine gets its own copies; analysis gets the originals.
+    // SharedArrayBuffer channels are shared read-only with both the worklet and analysis worker.
     const engineCopies = decoded.channels.map((c) => this.toEngineBuffer(c));
     const sendToEngine = () =>
       this.sendAudio(
@@ -320,6 +332,7 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
       this.emit('error', `Analysis failed: ${String(e)}`);
       return null;
     });
+    if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     if (crossfade) sendToEngine();
     this.track = { ...this.track, scan };
     return this.track;
@@ -356,7 +369,8 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
       };
       w.addEventListener('message', onMsg);
       const req: AnalysisRequest = { id, channels, sampleRate, buckets: WAVEFORM_BUCKETS };
-      w.postMessage(req, channels.map((c) => c.buffer as ArrayBuffer));
+      const transfer = channels.map((c) => c.buffer).filter((b): b is ArrayBuffer => b instanceof ArrayBuffer);
+      w.postMessage(req, transfer);
     });
   }
 
@@ -442,6 +456,13 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     this.outputAnalysis = enabled;
     this.analysisFrames = [];
     this.send({ type: 'outputAnalysis', enabled });
+    this.syncVisibility();
+  }
+
+  setSpectrumActive(enabled: boolean): void {
+    if (this.spectrumActive === enabled) return;
+    this.spectrumActive = enabled;
+    this.syncVisibility();
   }
 
   telemetry(): TelemetrySource {

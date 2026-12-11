@@ -33,14 +33,14 @@ export function isSupportedFileName(name: string, native = isTauri()): boolean {
  * file's native rate first, so decode resampling only happens when the
  * browser refuses that rate — and we report it.
  */
-export async function decodeFile(file: File, ctx: BaseAudioContext, metadata?: TrackMetadata): Promise<DecodedTrack> {
+export async function decodeFile(file: File, ctx: BaseAudioContext, metadata?: TrackMetadata, shared = false): Promise<DecodedTrack> {
   const bytes = await file.arrayBuffer();
-  // Parse the whole file: tags and cover art can sit beyond the sniffed header.
+  // Parse metadata before decodeAudioData detaches `bytes`, avoiding an extra full-file copy.
   const full = parseMetadata(bytes, file.name, file.size);
   const meta = full.container === 'unknown' && metadata ? metadata : full;
   let audio: AudioBuffer;
   try {
-    audio = await ctx.decodeAudioData(bytes.slice(0));
+    audio = await ctx.decodeAudioData(bytes);
   } catch (err) {
     throw new Error(`This browser cannot decode "${file.name}" (${meta.codec}). ${err instanceof Error ? err.message : ''}`.trim());
   }
@@ -48,7 +48,16 @@ export async function decodeFile(file: File, ctx: BaseAudioContext, metadata?: T
     throw new Error(`“${file.name}” has ${audio.numberOfChannels} channels. VELIQ requires a mono or stereo file.`);
   }
   const channels: Float32Array[] = [];
-  for (let c = 0; c < audio.numberOfChannels; c++) channels.push(audio.getChannelData(c).slice());
+  for (let c = 0; c < audio.numberOfChannels; c++) {
+    const src = audio.getChannelData(c);
+    if (shared && typeof SharedArrayBuffer !== 'undefined') {
+      const dst = new Float32Array(new SharedArrayBuffer(src.length * 4));
+      dst.set(src);
+      channels.push(dst);
+    } else {
+      channels.push(src.slice());
+    }
+  }
   return {
     id: nextId++,
     fileName: file.name,

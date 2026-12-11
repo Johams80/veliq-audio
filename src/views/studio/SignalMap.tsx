@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { samplesToMs } from '../../audio/engine/latency';
 import { bandIsEffective, eqResponseDb, logFreqs } from '../../audio/dsp/parametricEq';
 import { effectivePreamp } from '../../state/engine.store';
@@ -31,13 +32,30 @@ const db = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(1)} dB`;
 const fit = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 export function SignalMap() {
-  const s = useEngineStore();
+  const s = useEngineStore(
+    useShallow((st) => ({
+      track: st.track,
+      native: st.native,
+      signalPath: st.signalPath,
+      tone: st.tone,
+      normalize: st.normalize,
+      ab: st.ab,
+      eq: st.eq,
+      loudness: st.loudness,
+      crossfeed: st.crossfeed,
+      volumeDb: st.volumeDb,
+      limiterEnabled: st.limiterEnabled,
+      ceilingDbtp: st.ceilingDbtp,
+      staging: st.staging,
+    })),
+  );
   const t = s.track;
   const n = s.native;
   const meta = t?.metadata;
   const stages = new Map((s.signalPath?.chain?.stages ?? []).map((x) => [x.stage, x.samples]));
   const engineRate = n?.engineRate || s.signalPath?.contextRate || 48000;
   const limSamples = [...stages.entries()].find(([k]) => /limit/i.test(k))?.[1] ?? s.signalPath?.chain?.totalSamples;
+
   const toneOn = s.tone.bassDb !== 0 || s.tone.trebleDb !== 0 || s.tone.balance !== 0;
   const gain = s.normalize.enabled ? (s.normalize.gainDb ?? 0) : 0;
   const normOn = Math.abs(gain) > 0.005;
@@ -159,6 +177,7 @@ export function SignalMap() {
   const splitX = x(3) - GAP / 2; // between rate conversion and Tone
   const mergeX = x(7) - GAP / 2; // between Limiter and A/B
   const procLit = !raw;
+
   // Fonts differ per machine: squeeze any line that would leave its block.
   const svgRef = useRef<SVGSVGElement>(null);
   useLayoutEffect(() => {
@@ -171,6 +190,7 @@ export function SignalMap() {
       }
     });
   });
+
   const alignSamples = s.signalPath?.chain?.totalSamples ?? 0;
 
   return (
@@ -262,7 +282,22 @@ export function SignalMap() {
 
 /** Three plain answers under the map: is it bit-exact, how late is it, and what format is it at each step. */
 export function SignalDetails() {
-  const s = useEngineStore();
+  const s = useEngineStore(
+    useShallow((st) => ({
+      track: st.track,
+      native: st.native,
+      ab: st.ab,
+      signalPath: st.signalPath,
+      normalize: st.normalize,
+      staging: st.staging,
+      tone: st.tone,
+      eq: st.eq,
+      crossfeed: st.crossfeed,
+      loudness: st.loudness,
+      limiterEnabled: st.limiterEnabled,
+      volumeDb: st.volumeDb,
+    })),
+  );
   const t = s.track;
   const n = s.native;
   const raw = s.ab === 'raw';
@@ -345,6 +380,7 @@ export function SignalDetails() {
           ))}
         </ul>
       </section>
+
       <section className="card signal-details__card">
         <header className="card__head">
           <span className="eyebrow" title="Delay from the engine to the device. A/B stays in time: the Original route is delayed by the same look-ahead.">Latency</span>
@@ -361,6 +397,7 @@ export function SignalDetails() {
           </tbody>
         </table>
       </section>
+
       <section className="card signal-details__card">
         <header className="card__head">
           <span className="eyebrow" title="32-bit float can represent 24-bit integer PCM before gain or other processing.">Rate & bit depth, step by step</span>

@@ -231,7 +231,7 @@ impl Engine {
             },
             hop_fraction: cfg.hop_fraction,
             meter_frame: [0.0; METER_STRIDE],
-            mono: vec![0.0; 4096],
+            mono: vec![0.0; 16384],
             latency_total,
             layout_limiter: cfg.limiter_enabled,
             wanted_limiter: cfg.limiter_enabled,
@@ -480,7 +480,7 @@ impl Engine {
             sink.latency(self.latency_total);
         }
         if self.mono.len() < frames {
-            // Hosts render in fixed blocks; this only triggers if a host asks for a bigger block than 4096.
+            // Hosts render in fixed blocks; this only triggers if a host asks for a bigger block than 16384.
             self.mono.resize(frames, 0.0);
         }
         let mut src = self.source.clone();
@@ -649,6 +649,7 @@ impl Engine {
                     }
                 }
             }
+
             out_l[i] = y_l as f32;
             out_r[i] = y_r as f32;
 

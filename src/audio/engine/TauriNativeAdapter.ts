@@ -97,7 +97,6 @@ function limiterLatency(sampleRate: number): number {
 }
 
 const PREFS_KEY = 'output.native.v2';
-
 /** v2 keeps exclusive and upsampling from v1 but not a fixed device: devices picked while
  *  route following was broken (before v2) left VELIQ stuck on the speakers. */
 function loadPrefs(): NativePrefs {
@@ -120,6 +119,8 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
   private prefs: NativePrefs = loadPrefs();
   private info: NativeOutputInfo | null = null;
   private outputAnalysis = false;
+  private spectrumActive = false;
+  private loadSeq = 0;
   private analysisFrames: OutputAnalysisFrame[] = [];
   private meters: Float32Array[] = [];
   private columns: Float32Array[] = [];
@@ -157,9 +158,9 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
       this.emit('error', `Native output: ${String(e)}`);
     }
     if (typeof document !== 'undefined') {
-      const sync = () => void this.cmd({ type: 'visible', visible: document.visibilityState !== 'hidden' });
-      document.addEventListener('visibilitychange', sync);
+      document.addEventListener('visibilitychange', () => this.syncVisibility());
     }
+    this.syncVisibility();
   }
 
   private setInfo(info: NativeOutputInfo): void {
@@ -252,11 +253,22 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     });
   }
 
+  private syncVisibility(): void {
+    const pageVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+    void this.ready.then(() => {
+      void this.cmd({ type: 'visible', visible: pageVisible && (this.spectrumActive || this.outputAnalysis) });
+    });
+  }
+
   async load(file: File, opts: LoadOptions = {}): Promise<LoadedTrackInfo> {
+    const seq = ++this.loadSeq;
     await this.ready;
+    if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     const meta = await sniffMetadata(file);
+    if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     if (/opus/i.test(meta.codec)) throw new Error('The native decoder cannot play Opus. Use the web player in a browser with Opus support.');
     const bytes = new Uint8Array(await file.arrayBuffer());
+    if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     const id = ++this.seq;
     const ext = file.name.includes('.') ? (file.name.split('.').pop() ?? '') : '';
     diagnostics.log('track', `load #${id} (native decode)`);
@@ -269,6 +281,7 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
         'x-crossfade-ms': String(Math.max(0, Math.round((opts.crossfadeSec ?? 0) * 1000))),
       },
     });
+    if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     this.setInfo(r.output);
     this.current = { id, sourceRate: r.sampleRate, peaks: { buckets: r.waveformBuckets, channels: r.waveform.map((w) => Float32Array.from(w)) } };
     this.pos = 0;
@@ -409,6 +422,13 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     void this.ready.then(() => {
       if (this.outputAnalysis === enabled) void this.cmd({ type: 'outputAnalysis', enabled });
     });
+    this.syncVisibility();
+  }
+
+  setSpectrumActive(enabled: boolean): void {
+    if (this.spectrumActive === enabled) return;
+    this.spectrumActive = enabled;
+    this.syncVisibility();
   }
 
   telemetry(): TelemetrySource {

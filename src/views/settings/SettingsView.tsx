@@ -1,4 +1,5 @@
 import { useEffect, type CSSProperties } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { APP_CONFIG, type FftSize, type KnobFinish, type RouteProfileId } from '../../config/app.config';
 import { THEME_DEFAULTS } from '../../config/theme';
 import { samplesToMs } from '../../audio/engine/latency';
@@ -54,7 +55,18 @@ function Toggle({ checked, onChange, label, hint }: { checked: boolean; onChange
 }
 
 function PlaybackPanel() {
-  const lib = useLibraryStore();
+  const lib = useLibraryStore(
+    useShallow((st) => ({
+      autoAdvance: st.autoAdvance,
+      setAutoAdvance: st.setAutoAdvance,
+      crossfadeSec: st.crossfadeSec,
+      setCrossfadeSec: st.setCrossfadeSec,
+      shuffle: st.shuffle,
+      toggleShuffle: st.toggleShuffle,
+      repeat: st.repeat,
+      setRepeat: st.setRepeat,
+    })),
+  );
   const native = useEngineStore((st) => st.native !== null);
   return (
     <div className="grid-2">
@@ -111,7 +123,18 @@ function PlaybackPanel() {
 }
 
 function LoudnessPanel() {
-  const s = useEngineStore();
+  const s = useEngineStore(
+    useShallow((st) => ({
+      normalize: st.normalize,
+      setNormalize: st.setNormalize,
+      staging: st.staging,
+      setStaging: st.setStaging,
+      limiterEnabled: st.limiterEnabled,
+      setLimiterEnabled: st.setLimiterEnabled,
+      ceilingDbtp: st.ceilingDbtp,
+      setCeilingDbtp: st.setCeilingDbtp,
+    })),
+  );
   return (
     <div className="grid-2">
       <section className="panel">
@@ -151,18 +174,30 @@ function LoudnessPanel() {
 }
 
 function LibraryPanel() {
-  const lib = useLibraryStore();
+  const lib = useLibraryStore(
+    useShallow((st) => ({
+      itemsCount: st.items.length,
+      queueCount: st.queue.length,
+      favoritesCount: st.favorites.length,
+      playlistsCount: st.playlists.length,
+      loudnessCount: Object.keys(st.loudness).length,
+      clear: st.clear,
+      storageStatus: st.storageStatus,
+      storageError: st.storageError,
+      forgetLoudness: st.forgetLoudness,
+    })),
+  );
   return (
     <div className="grid-2">
       <section className="panel">
         <h3>Local library</h3>
         <p className="small">
-          {lib.items.length} tracks · {lib.queue.length} in queue
+          {lib.itemsCount} tracks · {lib.queueCount} in queue
         </p>
         <div className="row">
           <FilePickerButton mode="files" />
           <FilePickerButton mode="folder" />
-          <button type="button" className="btn btn--danger" onClick={lib.clear} disabled={lib.items.length === 0}>
+          <button type="button" className="btn btn--danger" onClick={lib.clear} disabled={lib.itemsCount === 0}>
             Clear library
           </button>
         </div>
@@ -173,10 +208,10 @@ function LibraryPanel() {
       <section className="panel">
         <h3>Saved on this device</h3>
         <p className="small">
-          {lib.favorites.length} favorites · {lib.playlists.length} playlists · loudness for {Object.keys(lib.loudness).length} tracks
+          {lib.favoritesCount} favorites · {lib.playlistsCount} playlists · loudness for {lib.loudnessCount} tracks
         </p>
         <p className="small muted">Favorites, playlists, and loudness data follow the track’s import path and size.</p>
-        <button type="button" className="btn btn--danger" onClick={() => lib.forgetLoudness()} disabled={Object.keys(lib.loudness).length === 0}>
+        <button type="button" className="btn btn--danger" onClick={() => lib.forgetLoudness()} disabled={lib.loudnessCount === 0}>
           Forget measured loudness
         </button>
       </section>
@@ -186,7 +221,17 @@ function LibraryPanel() {
 
 /** Native app: exclusive mode, the real-time buffer and what the hardware actually runs at. */
 function NativeOutputPanel() {
-  const s = useEngineStore();
+  const s = useEngineStore(
+    useShallow((st) => ({
+      native: st.native,
+      capabilities: st.capabilities,
+      outputBufferMs: st.outputBufferMs,
+      setOutputBuffer: st.setOutputBuffer,
+      exclusive: st.exclusive,
+      setExclusive: st.setExclusive,
+      setUpsample: st.setUpsample,
+    })),
+  );
   const n = s.native;
   const excl = s.capabilities.find((c) => c.id === 'output.exclusive');
   if (!n) return null;
@@ -263,7 +308,26 @@ function NativeOutputPanel() {
 }
 
 function OutputPanel() {
-  const s = useEngineStore();
+  const s = useEngineStore(
+    useShallow((st) => ({
+      capabilities: st.capabilities,
+      refreshCapabilities: st.refreshCapabilities,
+      selectedSink: st.selectedSink,
+      selectSink: st.selectSink,
+      native: st.native,
+      devices: st.devices,
+      refreshDevices: st.refreshDevices,
+      labelsAvailable: st.labelsAvailable,
+      requestLabels: st.requestLabels,
+      outputBufferMs: st.outputBufferMs,
+      setOutputBuffer: st.setOutputBuffer,
+      signalPath: st.signalPath,
+      autoSwitch: st.autoSwitch,
+      setAutoSwitch: st.setAutoSwitch,
+      activeProfile: st.activeProfile,
+      routeLog: st.routeLog,
+    })),
+  );
   const caps = s.capabilities;
   const sel = caps.find((c) => c.id === 'output.deviceSelection');
   const route = caps.find((c) => c.id === 'output.routeDetection');
@@ -271,7 +335,6 @@ function OutputPanel() {
   useEffect(() => {
     if (caps.length === 0) s.refreshCapabilities();
   }, [caps.length, s]);
-
   return (
     <div className="grid-2">
       <section className="panel">
@@ -307,7 +370,6 @@ function OutputPanel() {
           <p className="small muted">The browser hides device names until you grant access. Chromium asks via a microphone prompt; VELIQ stops the track immediately and never records.</p>
         )}
       </section>
-
       {s.native ? (
         <NativeOutputPanel />
       ) : (
@@ -330,7 +392,6 @@ function OutputPanel() {
         </p>
       </section>
       )}
-
       <section className="panel">
         <h3>
           Route auto-switching {route && <CapabilityBadge status={route.status} title={route.detail} />}
@@ -380,7 +441,17 @@ function OutputPanel() {
 }
 
 function DspPanel() {
-  const s = useEngineStore();
+  const s = useEngineStore(
+    useShallow((st) => ({
+      signalPath: st.signalPath,
+      fftSize: st.fftSize,
+      setFftSize: st.setFftSize,
+      limiterEnabled: st.limiterEnabled,
+      setLimiterEnabled: st.setLimiterEnabled,
+      ceilingDbtp: st.ceilingDbtp,
+      setCeilingDbtp: st.setCeilingDbtp,
+    })),
+  );
   const sr = s.signalPath?.contextRate ?? 48000;
   return (
     <div className="grid-2">
@@ -462,7 +533,17 @@ function VuReferencePanel() {
 }
 
 function AppearancePanel() {
-  const ui = useUiStore();
+  const ui = useUiStore(
+    useShallow((st) => ({
+      theme: st.theme,
+      themeNotice: st.themeNotice,
+      setAccent: st.setAccent,
+      resetTheme: st.resetTheme,
+      knobFinish: st.knobFinish,
+      setKnobFinish: st.setKnobFinish,
+      screenMode: st.screenMode,
+    })),
+  );
   return (
     <div className="grid-2">
       <section className="panel">
@@ -524,7 +605,13 @@ const GROUP_LABELS: Record<CapabilityGroup, string> = {
 };
 
 function DiagnosticsPanel() {
-  const s = useEngineStore();
+  const s = useEngineStore(
+    useShallow((st) => ({
+      signalPath: st.signalPath,
+      capabilities: st.capabilities,
+      refreshCapabilities: st.refreshCapabilities,
+    })),
+  );
   useEffect(() => {
     s.refreshCapabilities();
     // eslint-disable-next-line react-hooks/exhaustive-deps

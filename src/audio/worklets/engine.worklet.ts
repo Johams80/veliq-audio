@@ -136,7 +136,7 @@ class VeliqEngineProcessor extends AudioWorkletProcessor {
   }
 
   private fallbackSink(): TelemetrySink {
-    let batch = new Float32Array(FALLBACK_BATCH * METER_STRIDE);
+    const batch = new Float32Array(FALLBACK_BATCH * METER_STRIDE);
     let count = 0;
     let position = 0;
     let playing = false;
@@ -151,9 +151,7 @@ class VeliqEngineProcessor extends AudioWorkletProcessor {
         position = pos;
         playing = isPlaying;
         if (count >= FALLBACK_BATCH) {
-          const meters = batch;
-          this.post({ type: 'telemetry', meters, frames: count, position, playing }, [meters.buffer as ArrayBuffer]);
-          batch = new Float32Array(FALLBACK_BATCH * METER_STRIDE);
+          this.post({ type: 'telemetry', meters: batch, frames: count, position, playing });
           count = 0;
         }
       },

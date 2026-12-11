@@ -89,6 +89,7 @@ export interface AudioEngineAdapter {
   setOutputBuffer(ms: number): void;
   setFftSize(size: number): void;
   setOutputAnalysis?(enabled: boolean): void;
+  setSpectrumActive?(enabled: boolean): void;
   setTone(bassDb: number, trebleDb: number, balance: number): void;
   /** Parametric EQ: bands and pre-amp (an empty list with 0 dB = bypassed, bit-exact). */
   setEq(bands: EqBand[], preampDb: number): void;

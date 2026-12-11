@@ -67,6 +67,7 @@ export function LoudnessPanel() {
     clock.current = 0;
     activeRate.current = 0;
   };
+
   useLiveAnalysis((frame) => {
     if (activeRate.current && activeRate.current !== frame.sampleRate) reset();
     activeRate.current = frame.sampleRate;
@@ -149,6 +150,7 @@ function drawLoudnessHistory(surface: CanvasSurface, colors: Colors, history: Lo
   const bottom = height - 25;
   const y = (level: number) => top + (3 - Math.max(-60, Math.min(3, level))) / 63 * (bottom - top);
   const latest = history.at(-1)?.at ?? 0;
+
   for (const db of [0, -10, -20, -30, -40, -50, -60]) {
     ctx.textAlign = 'right';
     ctx.fillStyle = colors.muted;
@@ -189,7 +191,6 @@ function drawLoudnessHistory(surface: CanvasSurface, colors: Colors, history: Lo
 
 const phaseHistorySeconds = 10;
 type PhasePoint = { time: number; value: number | null };
-
 const emptyStereo = { correlation: null, balanceDb: null, sideToMidDb: null };
 
 export function StereoPanel({ graph }: { graph: 'vector' | 'scope' | 'phase' }) {
@@ -205,6 +206,7 @@ export function StereoPanel({ graph }: { graph: 'vector' | 'scope' | 'phase' }) 
   const stereo = useRef<ReturnType<typeof stereoReadout>>(emptyStereo);
   const [frozen, setFrozen] = useState(false);
   const [autoScale, setAutoScale] = useState(false);
+
   useLiveAnalysis((frame) => {
     if (frozen) return;
     latest.current = frame;
@@ -282,6 +284,7 @@ function drawPhaseHistory(s: CanvasSurface, colors: Colors, points: PhasePoint[]
   const y = (value: number) => top + (1 - value) * (bottom - top) / 2;
   const latest = points.at(-1)?.time ?? 0;
   const x = (offset: number) => right - offset / phaseHistorySeconds * (right - left);
+
   ctx.textAlign = 'right';
   for (const value of [1, 0, -1]) {
     ctx.fillStyle = colors.muted;
@@ -374,15 +377,16 @@ function drawVectorscope(s: CanvasSurface, colors: Colors, frame: OutputAnalysis
   ctx.fillText('MID', cx, 12);
   ctx.fillText('SIDE', cx + size + 22, cy);
   if (!frame) return;
-
   const scale = sampleScale(frame, autoScale) * size;
   ctx.fillStyle = colors.primary;
   ctx.globalAlpha = 0.62;
+  ctx.beginPath();
   for (let i = 0; i < frame.samples.length; i += 2) {
     const l = frame.samples[i];
     const r = frame.samples[i + 1];
-    ctx.fillRect(cx + (l - r) * scale / 2, cy - (l + r) * scale / 2, 1.4, 1.4);
+    ctx.rect(cx + (l - r) * scale / 2, cy - (l + r) * scale / 2, 1.4, 1.4);
   }
+  ctx.fill();
   ctx.globalAlpha = 1;
 }
 
@@ -401,7 +405,6 @@ function drawOscilloscope(s: CanvasSurface, colors: Colors, frame: OutputAnalysi
   ctx.globalAlpha = 1;
   ctx.textAlign = 'left';
   if (!frame || frame.samples.length < 4) return;
-
   const scale = sampleScale(frame, autoScale) * span;
   const frames = frame.samples.length / 2;
   for (const [channel, color] of [[0, colors.primary], [1, colors.secondary]] as const) {

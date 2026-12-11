@@ -1,4 +1,5 @@
 import { useEffect, type JSX } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { APP_CONFIG, type TabId } from './config/app.config';
 import { applyTheme } from './config/theme';
 import { BrandMark } from './components/shell/BrandMark';
@@ -32,7 +33,16 @@ const TAB_ICONS = {
 };
 
 export function App() {
-  const ui = useUiStore();
+  const ui = useUiStore(
+    useShallow((s) => ({
+      activeTab: s.activeTab,
+      subTab: s.subTab,
+      screenMode: s.screenMode,
+      theme: s.theme,
+      setTab: s.setTab,
+      setSubTab: s.setSubTab,
+    })),
+  );
   const theme = ui.theme;
   // Select primitives separately (a fresh object per render would re-trigger the store subscription).
   const nTracks = useLibraryStore((s) => s.items.length);

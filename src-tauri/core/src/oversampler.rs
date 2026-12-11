@@ -72,7 +72,7 @@ impl TruePeakDetector {
         let base = self.pos + 1;
         let w = &self.hist[base..base + t];
         let mut peak = w[self.group_delay].abs();
-        for ph in &self.phases {
+        for ph in self.phases.iter().skip(1) {
             let acc: f64 = ph.iter().zip(w).map(|(a, b)| a * b).sum();
             let a = acc.abs();
             if a > peak {

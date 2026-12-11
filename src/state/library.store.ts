@@ -71,7 +71,6 @@ export interface LibraryState {
   /** Seconds the end of one track overlaps the start of the next (0 = off). */
   crossfadeSec: number;
   setCrossfadeSec(sec: number): void;
-
   addFiles(files: Iterable<IncomingFile | File>): LibraryItem[];
   remove(id: string): void;
   clear(): void;
@@ -98,6 +97,29 @@ export interface LibraryState {
   itemsForKeys(keys: string[]): LibraryItem[];
 }
 
+export interface LibraryIndex {
+  byId: Map<string, LibraryItem>;
+  byKey: Map<string, LibraryItem>;
+}
+
+const indexCache = new WeakMap<LibraryItem[], LibraryIndex>();
+
+/** O(1) id/key lookups memoized per `items` array reference (safe even if tests mutate state directly). */
+export function getLibraryIndex(items: LibraryItem[]): LibraryIndex {
+  let cached = indexCache.get(items);
+  if (!cached) {
+    const byId = new Map<string, LibraryItem>();
+    const byKey = new Map<string, LibraryItem>();
+    for (const item of items) {
+      byId.set(item.id, item);
+      byKey.set(item.key, item);
+    }
+    cached = { byId, byKey };
+    indexCache.set(items, cached);
+  }
+  return cached;
+}
+
 let seq = 0;
 export const trackKey = (path: string, size: number) => `${path}|${size}`;
 
@@ -118,22 +140,59 @@ const persisted = loadPersisted('library', {
   crossfadeSec: 0,
 });
 
+const SCAN_BATCH_SIZE = 24;
+const SCAN_FLUSH_MS = 150;
+const IDB_DEBOUNCE_MS = 300;
+
 export const useLibraryStore = create<LibraryState>()((set, get) => {
   const save = () => {
-    const { favorites, playlists, loudness, truePeaks, shuffle, repeat, autoAdvance, crossfadeSec } = get();
-    savePersisted('library', { favorites, playlists, loudness, truePeaks, shuffle, repeat, autoAdvance, crossfadeSec });
+    const { favorites, playlists, shuffle, repeat, autoAdvance, crossfadeSec } = get();
+    savePersisted('library', { favorites, playlists, shuffle, repeat, autoAdvance, crossfadeSec });
   };
 
-  /** Reads headers in the background (4 at a time) so the table fills in progressively. */
+  /** Reads headers in the background (4 at a time) and flushes updates in batches. */
   const scan = async (items: LibraryItem[]) => {
     set((s) => ({ scanning: s.scanning + items.length }));
     let i = 0;
+    const pendingSummaries = new Map<string, TrackSummary>();
+    let completed = 0;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushBatch = () => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (pendingSummaries.size === 0 && completed === 0) return;
+      const batch = new Map(pendingSummaries);
+      const doneCount = completed;
+      pendingSummaries.clear();
+      completed = 0;
+      set((s) => ({
+        items: batch.size === 0
+          ? s.items
+          : s.items.map((x) => {
+              const summary = batch.get(x.id);
+              return summary ? { ...x, summary } : x;
+            }),
+        scanning: Math.max(0, s.scanning - doneCount),
+      }));
+    };
+
+    const scheduleFlush = () => {
+      if (pendingSummaries.size >= SCAN_BATCH_SIZE || completed >= SCAN_BATCH_SIZE) {
+        flushBatch();
+      } else if (flushTimer === null) {
+        flushTimer = setTimeout(flushBatch, SCAN_FLUSH_MS);
+      }
+    };
+
     const worker = async () => {
       while (i < items.length) {
         const it = items[i++];
         try {
           const m = await sniffMetadata(it.file);
-          const summary: TrackSummary = {
+          pendingSummaries.set(it.id, {
             title: m.title,
             artist: m.artist,
             album: m.album,
@@ -145,16 +204,17 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
             bitrate: m.bitrate,
             lossless: m.lossless,
             tier: m.container === 'unknown' ? 'unknown' : tierOf(m),
-          };
-          set((s) => ({ items: s.items.map((x) => (x.id === it.id ? { ...x, summary } : x)) }));
+          });
         } catch {
           /* unreadable header: the row keeps its file name */
         } finally {
-          set((s) => ({ scanning: Math.max(0, s.scanning - 1) }));
+          completed++;
+          scheduleFlush();
         }
       }
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
+    flushBatch();
   };
 
   return {
@@ -186,7 +246,7 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
     addFiles: (files) => {
       const incoming: IncomingFile[] = Array.from(files, (f) => (f instanceof File ? { file: f, path: f.webkitRelativePath || f.name } : f));
       const skippedNames: string[] = [];
-      const known = new Set(get().items.map((i) => i.key));
+      const known = new Set(getLibraryIndex(get().items).byKey.keys());
       const accepted = incoming
         .filter(({ file, path }) => {
           if (file.name.startsWith('.')) return false; // macOS ._ resource forks, .DS_Store
@@ -219,10 +279,12 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
       if (added.length && typeof Blob !== 'undefined') void scan(added);
       return added;
     },
+
     remove: (id) =>
       set((s) => ({
         items: s.items.filter((i) => i.id !== id),
         queue: s.queue.filter((q) => q !== id),
+        history: s.history.filter((h) => h !== id),
         currentId: s.currentId === id ? null : s.currentId,
       })),
     clear: () => set({ items: [], queue: [], currentId: null, history: [] }),
@@ -246,7 +308,8 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
       })),
     next: (opts) => {
       const { queue, currentId, items, shuffle, repeat } = get();
-      const find = (id: string | undefined) => items.find((x) => x.id === id) ?? null;
+      const { byId } = getLibraryIndex(items);
+      const find = (id: string | undefined) => (id ? byId.get(id) ?? null : null);
       if (queue.length === 0) return null;
       if (opts?.auto && repeat === 'one' && currentId) return find(currentId);
       if (shuffle) {
@@ -260,7 +323,8 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
     },
     previous: () => {
       const { queue, currentId, items, history, shuffle } = get();
-      const find = (id: string | undefined) => items.find((x) => x.id === id) ?? null;
+      const { byId } = getLibraryIndex(items);
+      const find = (id: string | undefined) => (id ? byId.get(id) ?? null : null);
       if (shuffle && history.length > 1) {
         const prev = history[history.length - 2];
         set({ history: history.slice(0, -2) });
@@ -307,24 +371,20 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
     setLoudness: (key, lufs) => {
       if (!Number.isFinite(lufs)) return;
       set((s) => ({ loudness: { ...s.loudness, [key]: lufs } }));
-      save();
     },
     setTruePeak: (key, dbtp) => {
       if (!Number.isFinite(dbtp)) return;
       set((s) => ({ truePeaks: { ...s.truePeaks, [key]: dbtp } }));
-      save();
     },
     forgetLoudness: () => {
       set({ loudness: {}, truePeaks: {} });
-      save();
     },
     itemsForKeys: (keys) => {
-      const byKey = new Map(get().items.map((i) => [i.key, i]));
+      const { byKey } = getLibraryIndex(get().items);
       return keys.map((k) => byKey.get(k)).filter((i): i is LibraryItem => i !== undefined);
     },
   };
 });
-
 
 let initialization: Promise<void> | undefined;
 
@@ -338,15 +398,42 @@ async function restoreAndSaveLibrary(): Promise<void> {
     storageStatus: 'unavailable',
     storageError: error instanceof Error || error instanceof DOMException ? error.message : 'Local storage is unavailable.',
   });
-
   try {
     database = await openLibraryStorage();
     let saved = await readLibrary(database);
-    useLibraryStore.setState(saved);
-
+    const hasLegacyCache = Object.keys(persisted.loudness).length > 0 || Object.keys(persisted.truePeaks).length > 0;
+    const mergedLoudness = { ...persisted.loudness, ...saved.loudness };
+    const mergedPeaks = { ...persisted.truePeaks, ...saved.truePeaks };
+    useLibraryStore.setState({
+      items: saved.items,
+      queue: saved.queue,
+      currentId: saved.currentId,
+      loudness: mergedLoudness,
+      truePeaks: mergedPeaks,
+    });
     let pending: LibraryArchive | undefined;
+    if (hasLegacyCache) {
+      // One-time migration: move loudness/truePeaks into IndexedDB and prune localStorage.
+      pending = {
+        items: saved.items,
+        queue: saved.queue,
+        currentId: saved.currentId,
+        loudness: mergedLoudness,
+        truePeaks: mergedPeaks,
+      };
+      const { favorites, playlists, shuffle, repeat, autoAdvance, crossfadeSec } = useLibraryStore.getState();
+      savePersisted('library', { favorites, playlists, shuffle, repeat, autoAdvance, crossfadeSec });
+    }
     let saving = false;
-    const flush = async (db: IDBDatabase) => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const db = database;
+
+    const flush = async () => {
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (saving || !pending) return;
       saving = true;
       useLibraryStore.setState({ storageStatus: 'saving', storageError: null });
       while (pending) {
@@ -363,12 +450,35 @@ async function restoreAndSaveLibrary(): Promise<void> {
       saving = false;
     };
 
-    const db = database;
+    const scheduleFlush = () => {
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => void flush(), IDB_DEBOUNCE_MS);
+    };
+
     useLibraryStore.subscribe((state, previous) => {
-      if (state.items === previous.items && state.queue === previous.queue && state.currentId === previous.currentId) return;
-      pending = { items: state.items, queue: state.queue, currentId: state.currentId };
-      if (!saving) void flush(db);
+      if (
+        state.items === previous.items &&
+        state.queue === previous.queue &&
+        state.currentId === previous.currentId &&
+        state.loudness === previous.loudness &&
+        state.truePeaks === previous.truePeaks
+      ) return;
+      pending = {
+        items: state.items,
+        queue: state.queue,
+        currentId: state.currentId,
+        loudness: state.loudness,
+        truePeaks: state.truePeaks,
+      };
+      useLibraryStore.setState({ storageStatus: 'saving', storageError: null });
+      scheduleFlush();
     });
+
+    if (pending) scheduleFlush();
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => void flush());
+    }
   } catch (error) {
     database?.close();
     reportError(error);

@@ -137,6 +137,11 @@ enum Cmd {
     Eq(EqSettings),
 }
 
+enum Garbage {
+    Track(Arc<Track>),
+    Analyzer(veliq_core::spectrum::SpectrumAnalyzer),
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputInfo {
@@ -279,18 +284,18 @@ struct Control {
     playing: Option<Arc<Track>>,
     playback_peak_dbtp: Option<f64>,
     error: Option<String>,
-    garbage_tx: Sender<Arc<Track>>,
+    garbage_tx: Sender<Garbage>,
 }
 
 pub fn spawn(telemetry: SharedTelemetry, on_route: Box<dyn Fn(OutputInfo) + Send>) -> Sender<Ctl> {
     let (ctl_tx, ctl_rx) = mpsc::channel::<Ctl>();
-    // Tracks the engine let go of are freed here, never on the audio thread.
-    let (garbage_tx, garbage_rx) = mpsc::channel::<Arc<Track>>();
+    // Tracks and analyzers the engine let go of are freed here, never on the audio thread.
+    let (garbage_tx, garbage_rx) = mpsc::channel::<Garbage>();
     std::thread::Builder::new()
         .name("veliq-free".into())
         .spawn(move || {
-            for t in garbage_rx {
-                drop(t)
+            for g in garbage_rx {
+                drop(g)
             }
         })
         .ok();
@@ -1119,7 +1124,6 @@ impl Control {
             "device rate {actual:?} · {}",
             platform::probe(&self.device_name)
         ));
-
         // About 23 ms at the stream rate (1024 frames at 44.1/48 kHz, 2048 at 88.2/96 kHz):
         // ample for the real-time thread, short enough that controls feel immediate.
         self.buffer_frames = if self.buffer_ms == 0 {
@@ -1129,6 +1133,7 @@ impl Control {
         } else {
             ((rate as f64 * self.buffer_ms as f64 / 1000.0).round() as u32).clamp(64, 8192)
         };
+
         let audio_tx = if cfg!(target_os = "macos") {
             let (render, audio_tx) = self.make_renderer(rate as f64);
             let started = platform::HalStream::start(
@@ -1253,7 +1258,9 @@ impl Control {
                     Cmd::Load(t) => engine.load(t),
                     Cmd::Crossfade(t, n) => engine.crossfade_to(t, n),
                     Cmd::Analyzer(a) => {
-                        let _old = engine.set_analyzer(a); // small, rare
+                        if let Some(old) = engine.set_analyzer(a) {
+                            let _ = garbage.send(Garbage::Analyzer(old));
+                        }
                     }
                     Cmd::Engine(EngineCmd::OutputAnalysis { enabled }) => {
                         analysis = enabled.then(|| OutputAnalysisTap::new(rate));
@@ -1281,7 +1288,7 @@ impl Control {
                 }
             }
             if let Some(t) = engine.take_retired() {
-                let _ = garbage.send(t);
+                let _ = garbage.send(Garbage::Track(t));
             }
             let budget = frames_total as f64 / rate;
             sink.note_callback_time((t0.elapsed().as_secs_f64() / budget.max(1e-9)) as f32);

@@ -57,7 +57,29 @@ export class TruePeakDetector {
     h[this.pos + T] = x;
     const base = this.pos + 1; // oldest sample of the window
     let peak = Math.abs(h[base + this.groupDelay]);
-    for (let p = 0; p < this.factor; p++) {
+    // Phase 0 lands at integer groupDelay, already checked via h[base + groupDelay].
+    if (this.factor === 4) {
+      const p1 = this.phases[1];
+      const p2 = this.phases[2];
+      const p3 = this.phases[3];
+      let a1 = 0;
+      let a2 = 0;
+      let a3 = 0;
+      for (let k = 0; k < T; k++) {
+        const v = h[base + k];
+        a1 += p1[k] * v;
+        a2 += p2[k] * v;
+        a3 += p3[k] * v;
+      }
+      if (a1 < 0) a1 = -a1;
+      if (a2 < 0) a2 = -a2;
+      if (a3 < 0) a3 = -a3;
+      if (a1 > peak) peak = a1;
+      if (a2 > peak) peak = a2;
+      if (a3 > peak) peak = a3;
+      return peak;
+    }
+    for (let p = 1; p < this.factor; p++) {
       const ph = this.phases[p];
       let acc = 0;
       for (let k = 0; k < T; k++) acc += ph[k] * h[base + k];

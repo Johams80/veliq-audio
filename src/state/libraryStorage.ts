@@ -5,12 +5,16 @@ export interface LibraryArchive {
   queue: string[];
   /** Track that was loaded when the app last closed, restored paused on launch. */
   currentId: string | null;
+  loudness: Record<string, number>;
+  truePeaks: Record<string, number>;
 }
 
 interface CatalogState {
   order: string[];
   queue: string[];
   current?: string | null;
+  loudness?: Record<string, number>;
+  truePeaks?: Record<string, number>;
 }
 
 const TRACKS = 'tracks';
@@ -58,7 +62,13 @@ export async function readLibrary(database: IDBDatabase): Promise<LibraryArchive
     return item ? [item] : [];
   });
   const current = state?.current ?? null;
-  return { items, queue: (state?.queue ?? []).filter((id) => byId.has(id)), currentId: current && byId.has(current) ? current : null };
+  return {
+    items,
+    queue: (state?.queue ?? []).filter((id) => byId.has(id)),
+    currentId: current && byId.has(current) ? current : null,
+    loudness: state?.loudness ?? {},
+    truePeaks: state?.truePeaks ?? {},
+  };
 }
 
 /** Write changed records and their order atomically. Unchanged audio is kept in place. */
@@ -73,7 +83,13 @@ export async function writeLibrary(database: IDBDatabase, previous: LibraryArchi
       before.delete(item.id);
     }
     for (const id of before.keys()) tracks.delete(id);
-    const catalog: CatalogState = { order: snapshot.items.map((item) => item.id), queue: snapshot.queue, current: snapshot.currentId };
+    const catalog: CatalogState = {
+      order: snapshot.items.map((item) => item.id),
+      queue: snapshot.queue,
+      current: snapshot.currentId,
+      loudness: snapshot.loudness,
+      truePeaks: snapshot.truePeaks,
+    };
     transaction.objectStore(CATALOG).put(catalog, STATE_KEY);
   } catch (error) {
     transaction.abort();

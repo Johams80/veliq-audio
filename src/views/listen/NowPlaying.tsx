@@ -1,6 +1,6 @@
 import { ClipChip } from '../../components/sound/GainStagingStrip';
 import { useEngineStore } from '../../state/engine.store';
-import { useLibraryStore } from '../../state/library.store';
+import { getLibraryIndex, useLibraryStore } from '../../state/library.store';
 import { useUiStore } from '../../state/ui.store';
 import { FilePickerButton } from '../../components/shell/FileDrop';
 import { Artwork, formatDuration, Icon, ICONS, qualityText } from '../../components/transport/PlaybackControls';
@@ -46,7 +46,7 @@ export function NowPlaying() {
 
   const m = track.metadata;
   const L = analysis?.loudness;
-  const byId = new Map(items.map((i) => [i.id, i]));
+  const { byId } = getLibraryIndex(items);
   const curIdx = currentId ? queue.indexOf(currentId) : -1;
   const gain = normalize.gainDb;
   const toneFlat = tone.bassDb === 0 && tone.trebleDb === 0 && tone.balance === 0;
@@ -63,7 +63,6 @@ export function NowPlaying() {
   return (
     <div className="np">
       {track.artworkUrl && <div className="np__ambient" style={{ backgroundImage: `url("${track.artworkUrl}")` }} aria-hidden="true" />}
-
       <header className="np__head">
         <div className="np-kicker">{m.album ?? (status === 'playing' ? 'Now playing' : 'Paused')}</div>
         <h1 className="np-title" title={m.title ?? track.fileName}>
