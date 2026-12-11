@@ -182,6 +182,19 @@ describe('EngineCore — clean playback path', () => {
     expect(exact).toBe(L.length - lat - from);
   });
 
+  it('applies the full normalization gain on both paths', () => {
+    const x = sine(SR, 1000, SR, 0.05);
+    for (const mode of ['processed', 'raw'] as const) {
+      const { core } = startedCore([x, x]);
+      core.setAb(mode);
+      core.setGainDb(18);
+      core.setRawGainDb(18);
+      const [out] = render(core, 120);
+      const peak = Math.max(...out.subarray(6000).map(Math.abs));
+      expect(gainToDb(peak / 0.05)).toBeCloseTo(18, 4);
+    }
+  });
+
   it('raw gain level-matches the Original without touching Processed', () => {
     const x = sine(SR, 1000, SR, 0.2);
     const a = startedCore([x, x]);
@@ -193,6 +206,23 @@ describe('EngineCore — clean playback path', () => {
     b.core.setRawGainDb(-4);
     b.core.snapVolume();
     expect(gainToDb(peakFrom(render(b.core, 200)[0]) / 0.2)).toBeCloseTo(0, 2);
+  });
+
+  it('applies tone to Processed and feeds Original the unfiltered samples', () => {
+    const x = sine(SR, 60, SR, 0.1);
+    const power = (out: Float32Array) => out.subarray(4800, 9600).reduce((sum, value) => sum + value * value, 0);
+
+    const processed = startedCore([x, x]);
+    processed.core.setTone({ bassDb: 6, trebleDb: 0, balance: 0 });
+    const [processedOut] = render(processed.core, 96);
+
+    const original = startedCore([x, x]);
+    original.core.setTone({ bassDb: 6, trebleDb: 0, balance: 0 });
+    original.core.setAb('raw');
+    const [originalOut] = render(original.core, 96);
+
+    expect(10 * Math.log10(power(processedOut) / power(originalOut))).toBeCloseTo(4.9, 1);
+    expect(power(originalOut)).toBeCloseTo(power(x), 4);
   });
 
   it('the chain is tone → EQ → normalize → limiter, and only the limiter adds latency', () => {
@@ -357,5 +387,56 @@ describe('EngineCore — clean transitions between songs (no pops)', () => {
     });
     expect(core.positionSamples).toBeGreaterThan(10000);
     expect(core.positionSamples).toBeLessThan(10000 + 6 * BLOCK);
+  });
+});
+
+describe('track crossfade', () => {
+  const dc = (v: number, n: number) => [new Float32Array(n).fill(v), new Float32Array(n).fill(v)];
+  const FADE = 4800; // 100 ms
+  const PRE = 20; // blocks to let the start ramp finish
+
+  it('mixes both tracks with equal-power gains, then plays only the new one', () => {
+    const { core, rec } = startedCore(dc(0.5, SR), config({ enabled: false }));
+    render(core, PRE);
+    core.crossfadeTo(dc(0.5, SR), FADE);
+    expect(core.crossfading).toBe(true);
+    const [L] = render(core, Math.ceil(FADE / BLOCK) + 4);
+    for (let i = 0; i < FADE; i += 97) {
+      const t = (i + 0.5) / FADE;
+      expect(L[i]).toBeCloseTo(0.5 * (Math.sin((t * Math.PI) / 2) + Math.cos((t * Math.PI) / 2)), 5);
+    }
+    expect(L[FADE + 10]).toBeCloseTo(0.5, 6);
+    expect(core.crossfading).toBe(false);
+    expect(rec.ended).toBe(0);
+  });
+
+  it('keeps the outgoing track at its own normalize gain when the new track’s gain arrives', () => {
+    const cfg = config({ enabled: false });
+    const { core } = startedCore(dc(0.5, SR), cfg);
+    core.setGainDb(-6);
+    core.snapVolume();
+    render(core, PRE);
+    core.crossfadeTo(dc(0, SR), FADE); // silent new track: only the outgoing one is heard
+    core.setGainDb(0);
+    core.snapVolume();
+    const [L] = render(core, 8);
+    const i = 500;
+    const t = (i + 0.5) / FADE;
+    expect(L[i]).toBeCloseTo(0.5 * 10 ** (-6 / 20) * Math.cos((t * Math.PI) / 2), 5);
+  });
+
+  it('caps the fade at what is left of the outgoing track, and is a plain start when paused', () => {
+    const { core } = startedCore(dc(0.5, PRE * BLOCK + 1000), config({ enabled: false }));
+    render(core, PRE);
+    core.crossfadeTo(dc(0.25, SR), FADE);
+    render(core, Math.ceil(1000 / BLOCK) + 1);
+    expect(core.crossfading).toBe(false);
+
+    const paused = new EngineCore(config({ enabled: false }), recordingSink().sink);
+    paused.load(dc(0.5, SR));
+    paused.crossfadeTo(dc(0.25, SR), FADE);
+    expect(paused.crossfading).toBe(false);
+    const [L] = render(paused, PRE);
+    expect(L[PRE * BLOCK - 1]).toBeCloseTo(0.25, 6);
   });
 });

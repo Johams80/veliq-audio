@@ -1,3 +1,4 @@
+import type { OutputAnalysisFrame } from '../telemetry/outputAnalysis';
 import type { LoudnessReport, QuickScan } from '../dsp/loudness';
 import type { WaveformPeaks } from '../dsp/waveformPeaks';
 import type { TrackMetadata } from '../io/metadata';
@@ -48,6 +49,7 @@ export interface TelemetrySource {
   drainMeters(cb: (frame: Float32Array) => void): number;
   /** Delivers unread spectrum columns in dBFS. Returns columns delivered. */
   drainSpectrum(cb: (column: Float32Array, bins: number) => void): number;
+  drainOutputAnalysis?(cb: (frame: OutputAnalysisFrame) => void): void;
   positionSamples(): number;
   sampleRate(): number;
   isPlaying(): boolean;
@@ -63,9 +65,17 @@ export interface EngineEvents {
   latency(): void;
 }
 
+export interface LoadOptions {
+  /**
+   * > 0: start the new track as soon as it is ready, crossfading out of the playing one over this many
+   * seconds. The engine falls back to a plain load when nothing is sounding or the transition can't overlap.
+   */
+  crossfadeSec?: number;
+}
+
 export interface AudioEngineAdapter {
   readonly kind: 'web-audio' | 'tauri-native';
-  load(file: File): Promise<LoadedTrackInfo>;
+  load(file: File, opts?: LoadOptions): Promise<LoadedTrackInfo>;
   play(): Promise<void>;
   pause(): void;
   seek(seconds: number): void;
@@ -78,6 +88,7 @@ export interface AudioEngineAdapter {
   /** Applies when the audio graph is next built (the store reloads the current track to apply it now). */
   setOutputBuffer(ms: number): void;
   setFftSize(size: number): void;
+  setOutputAnalysis?(enabled: boolean): void;
   setTone(bassDb: number, trebleDb: number, balance: number): void;
   /** Parametric EQ: bands and pre-amp (an empty list with 0 dB = bypassed, bit-exact). */
   setEq(bands: EqBand[], preampDb: number): void;

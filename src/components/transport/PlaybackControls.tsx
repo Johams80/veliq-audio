@@ -29,6 +29,7 @@ export const ICONS = {
   folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
   expand: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
   collapse: 'M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5',
+  mini: 'M3 5h18v14H3zM12 12h7v5h-7z',
   listen: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
   sound: 'M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4',
   studio: 'M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0M14 4v4M8 10v4M16 16v4',
@@ -108,6 +109,7 @@ export function VolumeKnob({ size = 72 }: { size?: number }) {
       onChange={setVolumeDb}
       format={(v) => (v <= V.minDb ? '−∞ dB' : v === 0 ? '0 dB' : `${v.toFixed(1)} dB`)}
       description="Playback volume. 0 dB plays the file at its own level."
+      showArc={false}
     />
   );
 }
@@ -140,10 +142,9 @@ export function VolumeControl({ size = 66 }: { size?: number }) {
         <Icon d={muted ? ICONS.muted : ICONS.speaker} />
       </button>
       <VolumeKnob size={size} />
-      <div className="vol-control__text" aria-hidden="true">
-        <span className="vol-control__label">{hw ? 'Device vol' : 'Volume'}</span>
-        <span className="vol-control__value mono">{muted ? 'Muted' : volumeDb === 0 ? '0 dB' : `${volumeDb.toFixed(1)} dB`}</span>
-      </div>
+      <span className="vol-control__value mono" aria-hidden="true">
+        {muted ? 'Muted' : volumeDb === 0 ? '0 dB' : `${volumeDb.toFixed(1)} dB`}
+      </span>
     </div>
   );
 }

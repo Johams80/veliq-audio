@@ -1,5 +1,4 @@
 import { useLayoutEffect, useRef } from 'react';
-import { APP_CONFIG } from '../../config/app.config';
 import { samplesToMs } from '../../audio/engine/latency';
 import { bandIsEffective, eqResponseDb, logFreqs } from '../../audio/dsp/parametricEq';
 import { effectivePreamp } from '../../state/engine.store';
@@ -67,16 +66,33 @@ export function SignalMap() {
     {
       key: 'decode',
       title: 'Decode',
-      lines: ['to 32-bit float', n ? 'gapless' : t?.resampledOnDecode ? `resampled ${khz(t.contextRate)}` : 'browser decoder', n ? 'native decoder' : ''],
+      lines: ['to 32-bit float', n ? 'native decoder' : t?.resampledOnDecode ? `resampled ${khz(t.contextRate)}` : 'browser decoder'],
       state: t?.resampledOnDecode && !n ? 'warn' : t ? 'active' : 'off',
-      badge: t?.resampledOnDecode && !n ? 'resampled' : 'exact',
+      badge: t?.resampledOnDecode ? 'resampled' : 'PCM',
     },
+    n
+      ? {
+          key: 'rate',
+          title: 'Rate conversion',
+          lines: n.upsampled || n.converted
+            ? [`${khz(n.sourceRate)} → ${khz(n.streamRate)}`, 'before DSP', 'band-limited sinc']
+            : ['file’s own rate'],
+          state: n.converted ? 'warn' : n.upsampled ? 'active' : 'bypassed',
+          badge: n.converted ? 'converted' : n.upsampled ? `×${n.upsampleFactor}` : 'bypassed',
+        }
+      : {
+          key: 'rate',
+          title: 'Context rate',
+          lines: [khz(s.signalPath?.contextRate), 'hardware rate unknown'],
+          state: t?.resampledOnDecode ? 'warn' : 'bypassed',
+          badge: t?.resampledOnDecode ? 'resampled' : 'context',
+        },
     {
       key: 'tone',
       title: 'Tone',
-      lines: toneOn ? [`bass ${db(s.tone.bassDb)}`, `treble ${db(s.tone.trebleDb)}`, s.tone.balance ? `balance ${s.tone.balance > 0 ? 'R' : 'L'} ${Math.abs(Math.round(s.tone.balance * 100))}%` : 'balance centre'] : ['flat', 'filters skipped'],
+      lines: toneOn ? [`bass ${db(s.tone.bassDb)}`, `treble ${db(s.tone.trebleDb)}`, s.tone.balance ? `balance ${s.tone.balance > 0 ? 'R' : 'L'} ${Math.abs(Math.round(s.tone.balance * 100))}%` : 'balance centre'] : ['flat · 0 dB', 'unity gain'],
       state: toneOn ? 'active' : 'bypassed',
-      badge: toneOn ? 'on' : 'bypassed',
+      badge: toneOn ? 'on' : 'unity',
     },
     {
       key: 'eq',
@@ -104,43 +120,24 @@ export function SignalMap() {
       key: 'limiter',
       title: 'True-peak limiter',
       lines: s.limiterEnabled
-        ? [`ceiling ${s.ceilingDbtp.toFixed(1)} dBTP`, s.staging.limitingDb > 0.05 ? `up to ${s.staging.limitingDb.toFixed(1)} dB off` : 'no peaks over', limSamples ? `4× · ${samplesToMs(limSamples, engineRate).toFixed(1)} ms ahead` : '4× oversampled']
-        : ['off', 'no safety net'],
-      state: s.limiterEnabled ? (s.staging.limitingDb > 0.05 ? 'active' : 'bypassed') : 'off',
-      badge: s.limiterEnabled ? (s.staging.limitingDb > 0.05 ? 'limiting' : 'idle') : 'off',
+        ? [`ceiling ${s.ceilingDbtp.toFixed(1)} dBTP`, 'live reduction on GR meter', limSamples ? `4× · ${samplesToMs(limSamples, engineRate).toFixed(1)} ms ahead` : '4× oversampled']
+        : ['off'],
+      state: s.limiterEnabled ? 'active' : 'off',
+      badge: s.limiterEnabled ? 'enabled' : 'off',
     },
     {
       key: 'ab',
       title: 'A/B switch',
-      lines: [raw ? 'A · Original' : 'B · Processed', `${APP_CONFIG.audio.abCrossfadeMs} ms crossfade`, s.staging.levelMatch ? 'level-matched' : 'not level-matched'],
-      state: 'active',
+      lines: [raw ? 'A · Original' : 'B · Processed', raw ? 'unprotected' : s.limiterEnabled ? 'limiter enabled' : 'unprotected', s.staging.levelMatch ? 'shared normalize gain' : 'original at unity gain'],
+      state: raw ? 'warn' : 'active',
       badge: raw ? 'A' : 'B',
     },
-    n
-      ? {
-          key: 'upsample',
-          title: 'Upsampler',
-          lines: n.upsampled
-            ? [`${khz(n.engineRate)} →`, `${khz(n.streamRate)} (×${n.upsampleFactor})`, 'band-limited sinc']
-            : n.converted
-              ? [`${khz(n.sourceRate)} →`, khz(n.streamRate), 'device can’t do file rate']
-              : ['file’s own rate', n.upsample ? 'at device maximum' : 'turned off'],
-          state: n.converted ? 'warn' : n.upsampled ? 'active' : 'bypassed',
-          badge: n.converted ? 'converted' : n.upsampled ? `×${n.upsampleFactor}` : 'bypassed',
-        }
-      : {
-          key: 'upsample',
-          title: 'Rate',
-          lines: [khz(s.signalPath?.contextRate), 'browser context'],
-          state: t?.resampledOnDecode ? 'warn' : 'bypassed',
-          badge: t?.resampledOnDecode ? 'resampled' : 'as decoded',
-        },
     n
       ? {
           key: 'output',
           title: n.deviceName || 'Output',
           lines: [
-            `${n.exclusiveHeld ? 'Exclusive' : 'Shared'} · ${khz(n.deviceRate || n.streamRate)}`,
+            `${n.exclusiveHeld ? 'Exclusive' : 'Shared'} · ${khz(n.deviceRate)}`,
             n.deviceBits ? `${n.deviceBits}-bit ${n.deviceFloat ? 'float' : 'integer'}` : 'format not reported',
             n.hwVolume ? `volume ${n.hwVolume.muted ? 'muted' : `${n.hwVolume.db.toFixed(1)} dB`}` : 'digital volume',
           ],
@@ -159,8 +156,8 @@ export function SignalMap() {
   const x = (i: number) => 8 + i * (W + GAP);
   const width = x(nodes.length) - GAP + 8;
   const mid = ROW1 + H / 2;
-  const splitX = x(2) - GAP / 2; // between Decode and Tone
-  const mergeX = x(6) - GAP / 2; // between Limiter and A/B
+  const splitX = x(3) - GAP / 2; // between rate conversion and Tone
+  const mergeX = x(7) - GAP / 2; // between Limiter and A/B
   const procLit = !raw;
   // Fonts differ per machine: squeeze any line that would leave its block.
   const svgRef = useRef<SVGSVGElement>(null);
@@ -168,7 +165,7 @@ export function SignalMap() {
     svgRef.current?.querySelectorAll<SVGTextElement>('text[data-max]').forEach((el) => {
       el.removeAttribute('textLength');
       const max = Number(el.dataset.max);
-      if (max > 0 && el.getComputedTextLength() > max) {
+      if (max > 0 && typeof el.getComputedTextLength === 'function' && el.getComputedTextLength() > max) {
         el.setAttribute('textLength', String(max));
         el.setAttribute('lengthAdjust', 'spacingAndGlyphs');
       }
@@ -197,7 +194,7 @@ export function SignalMap() {
 
         {/* main-row connectors */}
         {nodes.slice(0, -1).map((_, i) => {
-          const onProcessedOnly = i >= 1 && i <= 5; // Decode→Tone … Limiter→A/B
+          const onProcessedOnly = i >= 2 && i <= 6; // Rate conversion → Tone … Limiter → A/B
           const lit = onProcessedOnly ? procLit : true;
           return (
             <line
@@ -212,31 +209,31 @@ export function SignalMap() {
           );
         })}
 
-        {/* Original branch: splits after Decode, rejoins at the A/B switch */}
+        {/* Original branch: splits after rate conversion, rejoins at the A/B switch */}
         <path
-          d={`M${splitX},${mid} V${ROW2 + H2 / 2} H${x(2)}`}
+          d={`M${splitX},${mid} V${ROW2 + H2 / 2} H${x(3)}`}
           className={`signal-map__wire${raw ? ' is-lit' : ''}`}
           markerEnd={`url(#${raw ? 'sm-arrow-lit' : 'sm-arrow'})`}
           fill="none"
         />
         <path
-          d={`M${x(5) + W},${ROW2 + H2 / 2} H${mergeX} V${mid + 10} H${x(6) - 2}`}
+          d={`M${x(6) + W},${ROW2 + H2 / 2} H${mergeX} V${mid + 10} H${x(7) - 2}`}
           className={`signal-map__wire${raw ? ' is-lit' : ''}`}
           markerEnd={`url(#${raw ? 'sm-arrow-lit' : 'sm-arrow'})`}
           fill="none"
         />
         <g className={`signal-map__node is-branch${raw ? ' is-active' : ' is-bypassed'}`}>
-          <rect x={x(2)} y={ROW2} width={x(5) + W - x(2)} height={H2} rx="10" />
-          <text x={x(2) + 14} y={ROW2 + 22} className="signal-map__title" data-max={x(5) + W - x(2) - 28}>
+          <rect x={x(3)} y={ROW2} width={x(6) + W - x(3)} height={H2} rx="10" />
+          <text x={x(3) + 14} y={ROW2 + 22} className="signal-map__title" data-max={x(6) + W - x(3) - 28}>
             A · Original
           </text>
-          <text x={x(2) + 14} y={ROW2 + 40} className="signal-map__line" data-max={x(5) + W - x(2) - 28}>
-            {`same audio, untouched · delayed ${samplesToMs(alignSamples, engineRate).toFixed(2)} ms${s.staging.levelMatch && s.staging.rawGainDb ? ` · level-matched ${db(s.staging.rawGainDb)}` : ''}`}
+          <text x={x(3) + 14} y={ROW2 + 40} className="signal-map__line" data-max={x(6) + W - x(3) - 28}>
+            {`limiter bypassed · delayed ${samplesToMs(alignSamples, engineRate).toFixed(2)} ms${s.staging.levelMatch && s.staging.rawGainDb ? ` · normalize gain ${db(s.staging.rawGainDb)}` : ''}`}
           </text>
         </g>
 
         {nodes.map((nd, i) => (
-          <g key={nd.key} className={`signal-map__node is-${nd.state}${i >= 2 && i <= 5 && raw ? ' is-unheard' : ''}`}>
+          <g key={nd.key} className={`signal-map__node is-${nd.state}${i >= 3 && i <= 6 && raw ? ' is-unheard' : ''}`}>
             <rect x={x(i)} y={ROW1} width={W} height={H} rx="10" />
             <text x={x(i) + PAD} y={ROW1 + 22} className="signal-map__title" data-max={W - 2 * PAD}>
               {fit(nd.title, 22)}
@@ -255,7 +252,7 @@ export function SignalMap() {
           </g>
         ))}
 
-        <text x={x(2)} y={ROW1 - 12} className="signal-map__group">
+        <text x={x(3)} y={ROW1 - 12} className="signal-map__group">
           B · Processed
         </text>
       </svg>
@@ -279,18 +276,17 @@ export function SignalDetails() {
   // What changes the samples on the route you are hearing.
   const checks: { label: string; ok: boolean }[] = [];
   if (raw) {
-    checks.push({ label: 'Original route: tone, normalize and limiter not in the path', ok: true });
-    if (s.staging.levelMatch && Math.abs(s.staging.rawGainDb) > 0.005) checks.push({ label: `level-match gain ${db(s.staging.rawGainDb)}`, ok: false });
+    checks.push({ label: 'Original route bypasses tone, EQ, crossfeed and peak protection', ok: true });
+    if (s.staging.levelMatch && Math.abs(s.staging.rawGainDb) > 0.005) checks.push({ label: `matched normalization gain ${db(s.staging.rawGainDb)}`, ok: false });
   } else {
     const toneOn = s.tone.bassDb !== 0 || s.tone.trebleDb !== 0 || s.tone.balance !== 0;
-    checks.push({ label: toneOn ? 'tone controls are shaping the sound' : 'tone flat: filters skipped', ok: !toneOn });
+    checks.push({ label: toneOn ? 'tone controls are shaping the sound' : 'tone flat at unity gain', ok: !toneOn });
     const eqActive = s.eq.enabled && (s.eq.bands.some(bandIsEffective) || Math.abs(effectivePreamp(s.eq)) > 1e-6);
     checks.push({ label: eqActive ? 'parametric EQ is shaping the sound' : 'EQ flat: skipped', ok: !eqActive });
     checks.push({ label: s.crossfeed > 0 ? 'crossfeed is mixing the channels' : 'crossfeed off: skipped', ok: s.crossfeed === 0 });
     if (s.loudness.enabled) checks.push({ label: s.loudness.bassDb > 0 || s.loudness.trebleDb > 0 ? 'loudness compensation shaping bass/treble for the volume' : 'loudness compensation idle at reference volume', ok: !(s.loudness.bassDb > 0 || s.loudness.trebleDb > 0) });
     checks.push({ label: Math.abs(gain) > 0.005 ? `normalize gain ${db(gain)}` : 'normalize at unity', ok: Math.abs(gain) <= 0.005 });
-    const limiting = s.limiterEnabled && s.staging.limitingDb > 0.05;
-    checks.push({ label: limiting ? `limiter shaving up to ${s.staging.limitingDb.toFixed(1)} dB off peaks` : 'limiter idle: no peaks over the ceiling', ok: !limiting });
+    checks.push({ label: s.limiterEnabled ? 'True-peak protection enabled. The GR meter shows actual reduction.' : 'True-peak protection off', ok: !s.limiterEnabled });
   }
   if (n) {
     checks.push({ label: n.hwVolume ? 'volume set on the device, not in the samples' : 'digital volume in the engine', ok: !!n.hwVolume || s.volumeDb === 0 });
@@ -298,42 +294,49 @@ export function SignalDetails() {
       label: n.converted ? `converted ${khz(n.sourceRate)} → ${khz(n.streamRate)} (device limit)` : n.upsampled ? `upsampled ×${n.upsampleFactor} to ${khz(n.streamRate)} (your setting)` : 'played at the file’s own rate',
       ok: !n.converted && !n.upsampled,
     });
-    checks.push({ label: n.exclusiveHeld ? 'exclusive: nothing else mixed in' : 'shared: exact only while no other app plays', ok: n.exclusiveHeld });
+    checks.push({ label: n.exclusiveHeld ? 'Exclusive device access held' : 'Shared OS output', ok: n.exclusiveHeld });
+    if (t) {
+      const rateMatch = n.deviceRate > 0 && Math.abs(n.deviceRate - n.streamRate) < 0.5;
+      checks.push({ label: n.deviceRate > 0 ? `Hardware reports ${khz(n.deviceRate)}` : 'Hardware rate unavailable', ok: rateMatch });
+      const bits = t.metadata.bitDepth;
+      const depthMatch = !!bits && bits <= 24 && !!n.deviceBits && n.deviceBits >= bits;
+      checks.push({ label: `File depth ${bits ?? 'unknown'} · hardware depth ${n.deviceBits || 'unknown'}`, ok: depthMatch });
+    }
   } else {
     checks.push({ label: s.volumeDb === 0 ? 'volume at 0 dB' : `digital volume ${db(s.volumeDb)}`, ok: s.volumeDb === 0 });
-    checks.push({ label: t?.resampledOnDecode ? `browser resampled to ${khz(t.contextRate)}` : 'no resampling', ok: !t?.resampledOnDecode });
+    checks.push({ label: t?.resampledOnDecode ? `browser resampled to ${khz(t.contextRate)}` : 'browser decode rate matches when the file rate is known', ok: !!t?.metadata.sampleRate && !t.resampledOnDecode });
     checks.push({ label: 'browser output always goes through the OS mixer', ok: false });
   }
-  const changes = checks.filter((c) => !c.ok).length;
+  const hasPathLimits = checks.some((c) => !c.ok);
 
-  const upsamplerMs = n?.upsampled ? (33 / engineRate) * 1000 : 0; // filter delay: 33 input samples
-  const bufferMs = n ? (n.bufferFrames / streamRate) * 1000 : (s.signalPath?.baseLatencySec ?? 0) * 1000;
-  const osMs = n ? 0 : (s.signalPath?.outputLatencySec ?? 0) * 1000;
+  const bufferMs = s.signalPath?.baseLatencySec != null ? s.signalPath.baseLatencySec * 1000 : null;
+  const osMs = s.signalPath?.outputLatencySec != null ? s.signalPath.outputLatencySec * 1000 : null;
   const limMs = s.limiterEnabled ? samplesToMs(limSamples, engineRate) : 0;
   const latency = [
     { label: 'Limiter look-ahead', ms: limMs },
-    ...(n ? [{ label: 'Upsampling filter', ms: upsamplerMs }] : []),
     { label: n ? 'Output buffer' : 'Browser buffer', ms: bufferMs },
     ...(n ? [] : [{ label: 'OS output', ms: osMs }]),
   ];
-  const total = latency.reduce((a, b) => a + b.ms, 0);
+  const knownLatency = latency.reduce((sum, item) => sum + (item.ms ?? 0), 0);
+  const hasUnknownLatency = latency.some((item) => item.ms === null);
 
   const formats = [
     { label: 'File', value: t ? `${khz(t.metadata.sampleRate ?? t.decodedRate)} · ${t.metadata.lossless ? `${t.metadata.bitDepth ?? '?'}-bit` : 'lossy'}` : '—' },
     { label: 'Engine', value: `${khz(engineRate)} · 64-bit float math` },
     { label: 'Stream', value: `${khz(streamRate)} · 32-bit float` },
-    { label: 'Hardware', value: n ? `${khz(n.deviceRate || n.streamRate)} · ${n.deviceBits ? `${n.deviceBits}-bit ${n.deviceFloat ? 'float' : 'integer'}` : 'format not reported'}` : `${khz(s.signalPath?.contextRate)} · set by the OS` },
+    { label: 'Hardware', value: n ? `${khz(n.deviceRate)} · ${n.deviceBits ? `${n.deviceBits}-bit ${n.deviceFloat ? 'float' : 'integer'}` : 'format not reported'}` : 'Unavailable from the browser' },
   ];
 
   return (
     <div className="signal-details">
       <section className="card signal-details__card">
         <header className="card__head">
-          <span className="eyebrow">Bit-exact to the device?</span>
+          <span className="eyebrow">Source integrity</span>
         </header>
-        <p className={`signal-details__verdict${changes ? ' is-no' : ' is-yes'}`}>
-          {changes ? `No: ${changes} step${changes > 1 ? 's' : ''} change${changes > 1 ? '' : 's'} the samples` : 'Yes: every sample arrives unchanged'}
+        <p className={`signal-details__verdict${hasPathLimits ? ' is-no' : ' is-yes'}`}>
+          {!t ? 'Load a track to inspect its output path.' : hasPathLimits ? 'Review the active path and output limits.' : 'The reported path is consistent with source-rate playback.'}
         </p>
+        <p className="small muted">Device sample identity is unverified. Playback fades affect track boundaries.</p>
         <ul className="signal-details__list">
           {checks.map((c) => (
             <li key={c.label} className={c.ok ? 'is-ok' : 'is-change'}>
@@ -346,13 +349,13 @@ export function SignalDetails() {
         <header className="card__head">
           <span className="eyebrow" title="Delay from the engine to the device. A/B stays in time: the Original route is delayed by the same look-ahead.">Latency</span>
         </header>
-        <p className="signal-details__verdict mono">{total.toFixed(1)} ms</p>
+        <p className="signal-details__verdict mono">{hasUnknownLatency ? 'Known: ' : ''}{knownLatency.toFixed(1)} ms</p>
         <table className="table table--compact mono small">
           <tbody>
             {latency.map((l) => (
               <tr key={l.label}>
                 <td>{l.label}</td>
-                <td>{l.ms ? `${l.ms.toFixed(2)} ms` : '—'}</td>
+                <td>{l.ms === null ? 'Unavailable' : `${l.ms.toFixed(2)} ms`}</td>
               </tr>
             ))}
           </tbody>
@@ -360,7 +363,7 @@ export function SignalDetails() {
       </section>
       <section className="card signal-details__card">
         <header className="card__head">
-          <span className="eyebrow" title="32-bit float carries 24-bit precision with headroom above full scale, so nothing is lost between steps.">Rate & bit depth, step by step</span>
+          <span className="eyebrow" title="32-bit float can represent 24-bit integer PCM before gain or other processing.">Rate & bit depth, step by step</span>
         </header>
         <table className="table table--compact mono small signal-details__formats">
           <tbody>

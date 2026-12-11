@@ -2,28 +2,29 @@
 
 *VEL-ik* — **Hear Every Detail.**
 
-Cross-platform hi-res audiophile player built for the cleanest possible playback. One React + TypeScript + Vite codebase for browsers (AudioWorklet + Web Workers), with the Tauri v2 native bridge (bit-perfect native output) arriving in Phase 5. See `AGENTS.md` (architecture constitution) and `START_PROMPT.md` (phased plan).
+Cross-platform hi-res audiophile player built for the cleanest possible playback. One React + TypeScript + Vite codebase for browsers (AudioWorklet + Web Workers), with a Tauri v2 native bridge and macOS CoreAudio device output. See `AGENTS.md` (architecture constitution) and `START_PROMPT.md` (phased plan).
 
 ## Scope (revised 2026-11-28)
 
 VELIQ is a **pure playback path**. The restoration and enhancement tools from Phases 2–4 (De-clip, De-hum, De-click, spectral/voice/guitar de-noise, Spectral Repair, Music Rebalance, Loudness Maximizer) were removed because none of them makes a well-mastered file sound cleaner. They are preserved in git history (commit `7d26df3`).
 
-Signal path: **source → volume → tone (bit-exact bypass when flat) → clean normalize gain → true-peak limiter (safety net)**.
+Signal path: **source → sample-rate conversion when required or enabled → volume → tone → EQ and crossfeed → clean normalize gain → true-peak limiter**.
 
-- With tone flat, normalize at ±0 dB and volume at 0 dB, every sample reaches the output unchanged (tested bit-exact).
-- Normalize measures BS.1770 loudness and 4× oversampled true peak per track and never boosts past the song's own headroom, so it never drives the limiter.
-- Playback runs at the file's sample rate when the browser allows; Phase 5 adds native output with real sample-rate switching and large buffers.
+- Studio’s **Source Direct** preset selects Original, turns off loudness compensation and normalization-gain matching, and disables optional native upsampling. It keeps the current volume. The app reports the known route properties. Device sample identity requires a digital capture.
+- Normalize measures BS.1770 loudness and 4× oversampled true peak per track and never boosts past the song's own headroom, so normalization uses gain alone. The Processed route’s limiter still catches peaks from optional DSP.
+- macOS can request the file’s sample rate, exclusive access and a custom buffer. In a browser, the AudioContext rate is observable and the hardware rate is unknown.
 
 ## Features
 
 - Opens on a simple **Now Playing** screen (cover art, tags, quality line, play controls, volume)
 - Open files or whole folders (recursive, natural sort, non-audio skipped), or drop them anywhere
+- Imported songs and queue order are saved locally. The desktop app and browser each keep their own library.
 - Machined metal knobs in Brushed Silver, Champagne Gold or Titanium (Settings → Appearance)
 - Real PCM playback in an AudioWorklet engine (sample-accurate seek, A-B loop, click-free pause, seek, track ends and skips)
-- Latency-compensated, level-matched A/B (*Processed* vs *Original*)
+- Latency-compensated A/B with optional matching of normalization gain. Original bypasses peak protection.
 - `<HardwareKnob />` and `<HardwareMeter />`: peak/RMS LED bars with peak-hold and clip LEDs, analog VU needle, limiter gain-reduction readout
 - **Analyze** tab: log-frequency spectrogram, waveform, signal path
-- Container metadata (WAV, FLAC, MP3, Ogg, MP4/M4A), BS.1770-4 loudness, LRA, true peak and crest factor, computed in a worker
+- Container metadata (WAV, AIFF, FLAC, MP3, Ogg, MP4/M4A), BS.1770-4 loudness, LRA, true peak and crest factor, computed in a worker
 - Real-time health diagnostics (Settings → System): audio-thread load, overruns, stalls, dropouts, event timeline
 - Output device selection (`setSinkId`), output buffer request, route auto-switching profiles, and a truthful capability registry (`src/audio/capabilities.ts`)
 
@@ -40,6 +41,8 @@ npm ci
 > **Native binaries:** `node_modules` contains platform-specific binaries (esbuild, rollup). Always install on the machine that runs the commands. Don't copy `node_modules` between macOS and Linux.
 
 ## Scripts
+
+Run `./scripts/native-build.sh` to launch the desktop app. Closing the VELIQ window stops the launcher and its development server.
 
 | Command | Purpose |
 |---|---|

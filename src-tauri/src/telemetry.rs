@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use veliq_core::{Sink, METER_STRIDE};
+use veliq_core::{output_analysis::OutputAnalysisFrame, Sink, METER_STRIDE};
 
 pub const MAX_BINS: usize = 8193;
 
@@ -19,6 +19,7 @@ pub struct Shared {
     pub column: Vec<f32>,
     pub column_len: usize,
     pub column_fresh: bool,
+    pub output_analysis: Option<OutputAnalysisFrame>,
     pub position: usize,
     pub playing: bool,
     pub ended: u32,
@@ -39,6 +40,7 @@ impl Default for Shared {
             column: vec![0.0; MAX_BINS],
             column_len: 0,
             column_fresh: false,
+            output_analysis: None,
             position: 0,
             playing: false,
             ended: 0,
@@ -52,7 +54,9 @@ impl Default for Shared {
 impl Shared {
     /// Take the accumulated meters (and reset them), keeping transport state.
     pub fn drain(&mut self) -> Shared {
-        let out = self.clone();
+        let pending_analysis = self.output_analysis.take();
+        let mut out = self.clone();
+        out.output_analysis = pending_analysis;
         self.peak = [0.0; 2];
         self.sq = [0.0; 2];
         self.abs = [0.0; 2];
@@ -83,6 +87,10 @@ impl CallbackSink {
         }
     }
 
+    pub fn output_analysis(&mut self, frame: OutputAnalysisFrame) {
+        OutputAnalysisFrame::merge(&mut self.local.output_analysis, frame);
+    }
+
     pub fn note_callback_time(&mut self, ratio: f32) {
         if ratio > 1.0 {
             self.local.overruns += 1;
@@ -108,6 +116,9 @@ impl CallbackSink {
                 s.column[..n].copy_from_slice(&l.column[..n]);
                 s.column_len = n;
                 s.column_fresh = true;
+            }
+            if let Some(frame) = l.output_analysis.take() {
+                OutputAnalysisFrame::merge(&mut s.output_analysis, frame);
             }
             s.position = l.position;
             s.playing = l.playing;

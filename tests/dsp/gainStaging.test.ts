@@ -5,7 +5,6 @@ const base: StagingInputs = {
   mode: 'target',
   sourceLufs: -20,
   truePeakDbtp: -6,
-  samplePeakDbfs: -6.5,
   normalize: true,
   targetLufs: -14,
   ceilingDbtp: -1,
@@ -13,7 +12,7 @@ const base: StagingInputs = {
   levelMatch: true,
 };
 
-describe('Target mode (reaches the target; the limiter shaves the peaks)', () => {
+describe('Target mode (gain only)', () => {
   it('unmeasured track plays untouched', () => {
     const r = computeGainStaging({ ...base, sourceLufs: null });
     expect(r.gainDb).toBe(0);
@@ -30,20 +29,27 @@ describe('Target mode (reaches the target; the limiter shaves the peaks)', () =>
     expect(r.expectedPeakDbtp).toBe(-3);
   });
 
-  it('reaches the target past the headroom, the limiter taking the overs', () => {
-    // the screenshot case: −15.6 LUFS, peaks near full scale, target −10
+  it('stops short of a loud target when peaks consume the headroom', () => {
     const r = computeGainStaging({ ...base, sourceLufs: -15.6, truePeakDbtp: -0.5, targetLufs: -10, ceilingDbtp: -0.3 });
-    expect(r.gainDb).toBe(5.6);
-    expect(r.expectedOutputLufs).toBeCloseTo(-10, 9);
-    expect(r.headroomLimited).toBe(false);
-    expect(r.limitingDb).toBe(5.4);
-    expect(r.expectedPeakDbtp).toBe(-0.3); // output peaks held at the ceiling
+    expect(r.gainDb).toBeCloseTo(0.2, 9);
+    expect(r.expectedOutputLufs).toBeCloseTo(-15.4, 9);
+    expect(r.headroomLimited).toBe(true);
+    expect(r.limitingDb).toBe(0);
   });
 
-  it('stops short only when the target would need more than the allowed limiting', () => {
-    const r = computeGainStaging({ ...base, sourceLufs: -24, truePeakDbtp: -1, targetLufs: -8 }); // wants +16
-    expect(r.gainDb).toBe(STAGING_LIMITS.maxLimitingDb); // −1 + 8 − (−1) = 8 dB of limiting
-    expect(r.limitingDb).toBe(STAGING_LIMITS.maxLimitingDb);
+  it('never turns a track below the target down: the limiter holds peaks already over the ceiling', () => {
+    // Source −13.5 LUFS, true peak +0.4 dBTP, target −10, ceiling −0.3 (a clipped MP3).
+    const r = computeGainStaging({ ...base, sourceLufs: -13.5, truePeakDbtp: 0.4, targetLufs: -10, ceilingDbtp: -0.3 });
+    expect(r.gainDb).toBe(0);
+    expect(r.expectedOutputLufs).toBe(-13.5);
+    expect(r.limitingDb).toBeCloseTo(0.7, 9);
+    expect(r.headroomLimited).toBe(true);
+  });
+
+  it('with the limiter off, peaks already above the ceiling are still cut (nothing else prevents clipping)', () => {
+    const r = computeGainStaging({ ...base, truePeakDbtp: 0.5, limiterOn: false, ceilingDbtp: 0 });
+    expect(r.gainDb).toBe(-0.5);
+    expect(r.limitingDb).toBe(0);
     expect(r.headroomLimited).toBe(true);
   });
 
@@ -66,14 +72,13 @@ describe('Target mode (reaches the target; the limiter shaves the peaks)', () =>
     expect(r.limitingDb).toBe(2); // −9 + 6 + 4 − (−1)
   });
 
-  it('before the true peak is measured, uses the sample peak plus a margin', () => {
-    const r = computeGainStaging({ ...base, sourceLufs: -24, targetLufs: -8, truePeakDbtp: null, samplePeakDbfs: -2 });
-    // −2 + 1 margin → −1; allowed 8 dB over −1 → gain 8
-    expect(r.gainDb).toBe(8);
+  it('never boosts on sample peak alone', () => {
+    const r = computeGainStaging({ ...base, sourceLufs: -24, targetLufs: -8, truePeakDbtp: null });
+    expect(r.gainDb).toBe(0);
   });
 
   it('with no peak measurement at all, does not boost', () => {
-    const r = computeGainStaging({ ...base, truePeakDbtp: null, samplePeakDbfs: null });
+    const r = computeGainStaging({ ...base, truePeakDbtp: null });
     expect(r.gainDb).toBe(0);
     expect(r.headroomLimited).toBe(true);
   });
@@ -107,7 +112,7 @@ describe('Max clean (as loud as possible with zero limiting)', () => {
 
   it('ignores the LUFS target: a hot master already near the ceiling is not turned down', () => {
     const r = computeGainStaging({ ...mc, sourceLufs: -6, truePeakDbtp: -0.5, targetLufs: -14 });
-    expect(r.gainDb).toBe(0.2);
+    expect(r.gainDb).toBeCloseTo(0.2, 9);
   });
 
   it('only turns a song down when its peaks are over the ceiling', () => {
@@ -123,13 +128,13 @@ describe('Max clean (as loud as possible with zero limiting)', () => {
     expect(off.limitingDb).toBe(0);
   });
 
-  it('uses the sample peak plus a margin until the true peak is known', () => {
-    const r = computeGainStaging({ ...mc, truePeakDbtp: null, samplePeakDbfs: -6 });
-    expect(r.gainDb).toBeCloseTo(5.7 - STAGING_LIMITS.samplePeakMarginDb, 9);
+  it('waits for measured true peak before boosting', () => {
+    const r = computeGainStaging({ ...mc, truePeakDbtp: null });
+    expect(r.gainDb).toBe(0);
   });
 
   it('does nothing without any peak measurement, or with normalize off', () => {
-    expect(computeGainStaging({ ...mc, truePeakDbtp: null, samplePeakDbfs: null }).gainDb).toBe(0);
+    expect(computeGainStaging({ ...mc, truePeakDbtp: null }).gainDb).toBe(0);
     expect(computeGainStaging({ ...mc, normalize: false }).gainDb).toBe(0);
   });
 

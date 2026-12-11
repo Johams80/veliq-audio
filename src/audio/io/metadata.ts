@@ -1,5 +1,5 @@
 /**
- * Dependency-free container/metadata parser for WAV, FLAC, MP3 (ID3v2 + MPEG
+ * Dependency-free container/metadata parser for WAV, AIFF, FLAC, MP3 (ID3v2 + MPEG
  * frame header), Ogg (Vorbis / Opus / FLAC-in-Ogg) and MP4/M4A (AAC, ALAC).
  *
  * We parse containers ourselves because `decodeAudioData` always returns
@@ -7,7 +7,7 @@
  * native sample rate, which an audiophile player must report truthfully.
  */
 export interface TrackMetadata {
-  container: 'wav' | 'flac' | 'mp3' | 'ogg' | 'mp4' | 'unknown';
+  container: 'wav' | 'aiff' | 'flac' | 'mp3' | 'ogg' | 'mp4' | 'unknown';
   codec: string;
   title?: string;
   artist?: string;
@@ -79,12 +79,40 @@ export function parseMetadata(buf: ArrayBuffer, fileName = '', fileSize = buf.by
   if (dv.byteLength < 12) return { container: 'unknown', codec: 'unknown', lossless: false };
   const magic4 = ascii(dv, 0, 4);
   if (magic4 === 'RIFF' && ascii(dv, 8, 4) === 'WAVE') return parseWav(dv);
+  const form = ascii(dv, 8, 4);
+  if (magic4 === 'FORM' && (form === 'AIFF' || form === 'AIFC')) return parseAiff(dv, form === 'AIFC');
   if (magic4 === 'fLaC') return parseFlac(dv, 4);
   if (magic4 === 'OggS') return parseOgg(dv);
   if (ascii(dv, 4, 4) === 'ftyp') return parseMp4(dv);
   if (ascii(dv, 0, 3) === 'ID3' || (dv.getUint8(0) === 0xff && (dv.getUint8(1) & 0xe0) === 0xe0)) return parseMp3(dv, fileSize);
   const ext = fileName.split('.').pop()?.toLowerCase() ?? '';
   return { container: 'unknown', codec: ext || 'unknown', lossless: false };
+}
+
+function parseAiff(dv: DataView, compressed: boolean): TrackMetadata {
+  const meta: TrackMetadata = { container: 'aiff', codec: compressed ? 'AIFF-C' : 'PCM', lossless: !compressed };
+  for (let off = 12; off + 8 <= dv.byteLength;) {
+    const size = dv.getUint32(off + 4);
+    const body = off + 8;
+    if (ascii(dv, off, 4) === 'COMM' && size >= (compressed ? 22 : 18) && body + size <= dv.byteLength) {
+      const format = compressed ? ascii(dv, body + 18, 4) : 'NONE';
+      const isPcm = ['NONE', 'twos', 'sowt', 'in24', 'in32', 'fl32', 'FL32', 'fl64', 'FL64'].includes(format);
+      const exponent = dv.getUint16(body + 8);
+      const mantissa = dv.getUint32(body + 10) * 2 ** -31 + dv.getUint32(body + 14) * 2 ** -63;
+      const rate = exponent > 0 && exponent < 0x7fff ? mantissa * 2 ** (exponent - 16383) : 0;
+      meta.channels = dv.getUint16(body);
+      meta.lossless = isPcm;
+      meta.codec = isPcm ? 'PCM' : `AIFF-C (${format})`;
+      meta.bitDepth = isPcm ? dv.getUint16(body + 6) : undefined;
+      if (Number.isFinite(rate) && rate > 0) {
+        meta.sampleRate = rate;
+        meta.durationSec = dv.getUint32(body + 2) / rate;
+      }
+      break;
+    }
+    off = body + size + (size % 2);
+  }
+  return meta;
 }
 
 // ---------------------------------------------------------------- WAV

@@ -1,5 +1,6 @@
 use veliq_core::fft::Fft;
 use veliq_core::loudness::{analyze_loudness, quick_scan, waveform_peaks};
+use veliq_core::output_analysis::{OutputAnalysisFrame, OutputAnalysisTap};
 use veliq_core::oversampler::measure_true_peak;
 use veliq_core::spectrum::SpectrumAnalyzer;
 use veliq_core::tone::{biquad_response_db, shelf_coeffs, Shelf, ToneControl, ToneSettings};
@@ -62,9 +63,43 @@ fn tone_shelves_and_flat_bypass() {
     t.set(ToneSettings { bass_db: 0.0, treble_db: 0.0, balance: 0.0 });
     assert!(t.is_flat());
     t.set(ToneSettings { bass_db: 0.0, treble_db: 0.0, balance: 0.5 });
+    t.snap();
     let mut f = [1.0, 1.0];
     t.process_frame(&mut f);
     assert_eq!(f, [0.5, 1.0]);
+}
+
+#[test]
+fn tone_shelf_is_stable_at_16khz_and_controls_fade_to_unity() {
+    let rate = 16_000.0;
+    let midpoint = 7_200.0;
+    let mut tone = ToneControl::new(rate);
+    let flat = ToneSettings { bass_db: 0.0, treble_db: 0.0, balance: 0.0 };
+    tone.set(ToneSettings { treble_db: 6.0, ..flat });
+    let mut first = [0.25; 2];
+    tone.process_frame(&mut first);
+    assert_eq!(first, [0.25; 2]);
+    let (mut input_power, mut output_power) = (0.0f64, 0.0f64);
+    for i in 0..16_000 {
+        let input = 0.1 * (2.0 * std::f64::consts::PI * midpoint * i as f64 / rate).sin();
+        let mut frame = [input; 2];
+        tone.process_frame(&mut frame);
+        if i >= 8_000 {
+            input_power += input * input;
+            output_power += frame[0] * frame[0];
+        }
+    }
+    let gain = 10.0 * (output_power / input_power).log10();
+    assert!((gain - 3.0).abs() < 0.01, "{gain}");
+    tone.set(flat);
+    for _ in 0..350 {
+        let mut frame = [0.25; 2];
+        tone.process_frame(&mut frame);
+    }
+    assert!(tone.is_flat());
+    let mut frame = [0.25, -0.3];
+    tone.process_frame(&mut frame);
+    assert_eq!(frame, [0.25, -0.3]);
 }
 
 #[test]
@@ -165,4 +200,23 @@ fn streaming_upsampler_matches_the_offline_filter() {
         }
         assert!(worst < 1e-5, "{l}x: streaming differs from offline by {worst}");
     }
+}
+
+#[test]
+fn output_analysis_merges_rendered_audio_without_losing_channel_power() {
+    let left = sine(997.0, 0.1, 0.25);
+    let right: Vec<f32> = left.iter().map(|&sample| -0.5 * sample).collect();
+    let mut tap = OutputAnalysisTap::new(SR);
+    let mut pending = None;
+    for (l, r) in left.chunks(256).zip(right.chunks(256)) {
+        tap.push(l, r, |frame| OutputAnalysisFrame::merge(&mut pending, frame));
+    }
+    let captured = pending.expect("three complete packets");
+    assert_eq!(captured.frames, 4800);
+    assert_eq!(captured.sample_count, 1024);
+    assert_eq!(captured.samples[0], left[3200]);
+    assert_eq!(captured.samples[1], right[3200]);
+    assert!(captured.weighted > 0.0);
+    assert!((captured.peak - 0.25).abs() < 0.0001);
+    assert!((captured.cross / (captured.left * captured.right).sqrt() + 1.0).abs() < 1e-9);
 }

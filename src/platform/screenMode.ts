@@ -42,6 +42,10 @@ export function fitScale(stage: Size, viewport: Size): number {
 }
 
 export function computeLayout(mode: ScreenMode, display: Size, viewport: Size, cfg: ScreenCfg = APP_CONFIG.screen): StageLayout {
+  if (mode === 'mini') {
+    const stage = { width: cfg.mini.width, height: cfg.mini.height };
+    return { mode, stage, scale: fitScale(stage, viewport), compact: false };
+  }
   if (mode === 'fullscreen') {
     return { mode, stage: { width: Math.round(viewport.width), height: Math.round(viewport.height) }, scale: 1, compact: viewport.width < cfg.compactBreakpoint };
   }
@@ -49,7 +53,7 @@ export function computeLayout(mode: ScreenMode, display: Size, viewport: Size, c
   return { mode, stage, scale: fitScale(stage, viewport), compact };
 }
 
-/** The only legal transitions. */
+/** The fullscreen toggle: default ↔ fullscreen; leaving the mini player returns to default. */
 export function nextScreenMode(current: ScreenMode): ScreenMode {
   return current === 'default' ? 'fullscreen' : 'default';
 }

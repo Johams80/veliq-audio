@@ -1,3 +1,4 @@
+import type { OutputAnalysisFrame } from './outputAnalysis';
 import { peekEngine } from '../engine/engineInstance';
 
 export type MeterListener = (frame: Float32Array, sampleRate: number) => void;
@@ -12,6 +13,8 @@ export type FrameListener = (dtSec: number) => void;
 class TelemetryHub {
   private meters = new Set<MeterListener>();
   private spectra = new Set<SpectrumListener>();
+  private outputAnalysis = new Set<(frame: OutputAnalysisFrame) => void>();
+  private analysisEngine: ReturnType<typeof peekEngine> = null;
   private frames = new Set<FrameListener>();
   private raf = 0;
   private last = 0;
@@ -29,6 +32,18 @@ class TelemetryHub {
     return () => this.spectra.delete(l);
   }
 
+  onOutputAnalysis(listener: (frame: OutputAnalysisFrame) => void): () => void {
+    this.outputAnalysis.add(listener);
+    this.ensure();
+    return () => {
+      this.outputAnalysis.delete(listener);
+      if (this.outputAnalysis.size === 0) {
+        this.analysisEngine?.setOutputAnalysis?.(false);
+        this.analysisEngine = null;
+      }
+    };
+  }
+
   onFrame(l: FrameListener): () => void {
     this.frames.add(l);
     this.ensure();
@@ -42,7 +57,7 @@ class TelemetryHub {
       const dt = Math.min(0.1, (now - this.last) / 1000);
       this.last = now;
       this.pump(dt);
-      if (this.meters.size + this.spectra.size + this.frames.size > 0) this.raf = requestAnimationFrame(tick);
+      if (this.meters.size + this.spectra.size + this.outputAnalysis.size + this.frames.size > 0) this.raf = requestAnimationFrame(tick);
       else this.raf = 0;
     };
     this.raf = requestAnimationFrame(tick);
@@ -50,10 +65,16 @@ class TelemetryHub {
 
   private pump(dt: number): void {
     const engine = peekEngine();
+    if (this.outputAnalysis.size && engine !== this.analysisEngine) {
+      this.analysisEngine?.setOutputAnalysis?.(false);
+      this.analysisEngine = engine;
+      engine?.setOutputAnalysis?.(true);
+    }
     if (engine) {
       const t = engine.telemetry();
       const sr = t.sampleRate();
       if (this.meters.size) t.drainMeters((f) => this.meters.forEach((l) => l(f, sr)));
+      if (this.outputAnalysis.size) t.drainOutputAnalysis?.((f) => this.outputAnalysis.forEach((listener) => listener(f)));
       if (this.spectra.size) {
         const delivered = t.drainSpectrum((col, bins) => this.spectra.forEach((l) => l(col, bins, sr)));
         const analyser = delivered === 0 ? engine.analyser() : null;

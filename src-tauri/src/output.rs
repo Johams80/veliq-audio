@@ -16,8 +16,11 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 use veliq_core::crossfeed::CrossfeedLevel;
 use veliq_core::eq::{BandKind, EqBand, EqSettings};
-use veliq_core::resample::{resample, StreamUpsampler};
+use veliq_core::oversampler::measure_true_peak;
+use veliq_core::output_analysis::OutputAnalysisTap;
+use veliq_core::resample::resample;
 use veliq_core::tone::ToneSettings;
+use veliq_core::units::gain_to_db;
 use veliq_core::{AbMode, Engine, EngineConfig, Track};
 
 use crate::platform::{self, DeviceInfo};
@@ -64,6 +67,9 @@ pub enum EngineCmd {
     },
     Visible {
         visible: bool,
+    },
+    OutputAnalysis {
+        enabled: bool,
     },
     FftSize {
         size: usize,
@@ -123,6 +129,8 @@ fn eq_settings(bands: &[EqBandDto], preamp_db: f64) -> EqSettings {
 /// Commands to the audio thread (never allocate on the receiving side).
 enum Cmd {
     Load(Arc<Track>),
+    /// Start a track now, crossfading out of the playing one over this many samples.
+    Crossfade(Arc<Track>, usize),
     Engine(EngineCmd),
     Analyzer(Option<veliq_core::spectrum::SpectrumAnalyzer>),
     /// Parametric EQ, converted on the control thread (plain data: no allocation on the audio thread).
@@ -148,13 +156,15 @@ pub struct OutputInfo {
     pub source_rate: u32,
     /// The device could not run at the file's rate, so the track was converted.
     pub converted: bool,
+    /// Measured peak after app-side rate conversion, when it occurs.
+    pub playback_peak_dbtp: Option<f64>,
     /// Upsampling to the highest rate the device supports is on.
     pub upsample: bool,
     /// This track plays upsampled (an integer multiple of its own rate).
     pub upsampled: bool,
     /// Rate the engine (tone, normalize, limiter, meters, positions) runs at.
     pub engine_rate: u32,
-    /// Stream rate ÷ engine rate (1 = no upsampling).
+    /// Stream rate ÷ the selected base rate (1 = no optional upsampling).
     pub upsample_factor: u32,
     /// Bits per sample the hardware runs at (0 = not reported) and whether it is float.
     pub device_bits: u32,
@@ -172,6 +182,8 @@ pub struct LoadInfo {
 pub enum Ctl {
     Load {
         track: Arc<Track>,
+        /// > 0: overlap with the playing track for this long (only without a stream rebuild).
+        crossfade_ms: u32,
         reply: Sender<Result<LoadInfo, String>>,
     },
     Engine(EngineCmd),
@@ -179,7 +191,7 @@ pub enum Ctl {
         device: Option<String>,
         exclusive: bool,
         /// 0 = chosen automatically for the stream rate.
-        buffer_frames: u32,
+        buffer_ms: u32,
         upsample: bool,
         reply: Sender<Result<OutputInfo, String>>,
     },
@@ -189,7 +201,7 @@ pub enum Ctl {
     /// The stream with this generation reported an error (device reset, unplugged, hog change).
     StreamError(u64),
     RouteChanged,
-    Shutdown,
+    Shutdown(Sender<()>),
 }
 
 #[derive(Clone)]
@@ -202,6 +214,7 @@ struct Mirror {
     ceiling: f64,
     ab: AbMode,
     visible: bool,
+    output_analysis: bool,
     fft_size: usize,
     eq: EqSettings,
     crossfeed: u8,
@@ -253,17 +266,18 @@ struct Control {
     exclusive_held: bool,
     buffer_frames: u32,
     /// Requested buffer (0 = automatic: about 23 ms at the stream rate).
-    buffer_req: u32,
+    buffer_ms: u32,
     upsample: bool,
-    /// Rate the engine runs at, and the integer factor the output callback upsamples by.
+    /// Base rate and optional integer factor. The engine renders at their product.
     engine_rate: u32,
     factor: u32,
     phys: Option<platform::PhysFormat>,
     buffer_fixed: bool,
     mirror: Mirror,
-    /// The track as decoded, and as played (converted only if the device needs it).
+    /// The original decode and the PCM prepared at the render rate.
     source: Option<Arc<Track>>,
     playing: Option<Arc<Track>>,
+    playback_peak_dbtp: Option<f64>,
     error: Option<String>,
     garbage_tx: Sender<Arc<Track>>,
 }
@@ -310,8 +324,8 @@ pub fn spawn(telemetry: SharedTelemetry, on_route: Box<dyn Fn(OutputInfo) + Send
                 exclusive_requested: false,
                 exclusive_held: false,
                 buffer_frames: 1024,
-                buffer_req: 0,
-                upsample: true,
+                buffer_ms: 0,
+                upsample: false,
                 engine_rate: 0,
                 factor: 1,
                 phys: None,
@@ -322,15 +336,17 @@ pub fn spawn(telemetry: SharedTelemetry, on_route: Box<dyn Fn(OutputInfo) + Send
                     gain_db: 0.0,
                     raw_gain_db: 0.0,
                     limiter_on: true,
-                    ceiling: -0.3,
+                    ceiling: -1.0,
                     ab: AbMode::Processed,
                     visible: true,
+                    output_analysis: false,
                     fft_size: 4096,
                     eq: veliq_core::eq::EQ_FLAT,
                     crossfeed: 0,
                 },
                 source: None,
                 playing: None,
+                playback_peak_dbtp: None,
                 error: None,
                 garbage_tx,
             };
@@ -371,15 +387,19 @@ impl Control {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             match msg {
-                Ctl::Load { track, reply } => {
-                    let r = self.load(track);
+                Ctl::Load {
+                    track,
+                    crossfade_ms,
+                    reply,
+                } => {
+                    let r = self.load(track, crossfade_ms);
                     let _ = reply.send(r);
                 }
                 Ctl::Engine(cmd) => self.engine(cmd),
                 Ctl::SetOutput {
                     device,
                     exclusive,
-                    buffer_frames,
+                    buffer_ms,
                     upsample,
                     reply,
                 } => {
@@ -390,7 +410,7 @@ impl Control {
                         self.device_name = d;
                     }
                     self.exclusive_requested = exclusive && platform::EXCLUSIVE_SUPPORTED;
-                    self.buffer_req = buffer_frames;
+                    self.buffer_ms = buffer_ms.min(500);
                     let r = self.rebuild_keep_position().map(|_| self.info());
                     let _ = reply.send(r);
                 }
@@ -432,7 +452,11 @@ impl Control {
                         platform::trace(platform::probe(&self.device_name));
                     }
                 }
-                Ctl::Shutdown => break,
+                Ctl::Shutdown(done) => {
+                    self.release();
+                    let _ = done.send(());
+                    return;
+                }
             }
         }
         self.release();
@@ -578,7 +602,7 @@ impl Control {
             info.exclusive_held,
             info.stream_rate,
             info.hw_volume.map(|v| ((v.db * 10.0).round(), v.muted)),
-            info.error,
+            (&info.error, info.playback_peak_dbtp, info.device_rate, info.device_bits),
             info.devices
                 .iter()
                 .map(|d| d.name.as_str())
@@ -623,6 +647,7 @@ impl Control {
                 }
             }
             EngineCmd::Visible { visible } => m.visible = *visible,
+            EngineCmd::OutputAnalysis { enabled } => m.output_analysis = *enabled,
             EngineCmd::Crossfeed { level } => m.crossfeed = *level,
             EngineCmd::Eq { bands, preamp_db } => {
                 let s = eq_settings(bands, *preamp_db);
@@ -827,22 +852,18 @@ impl Control {
         (engine, factor)
     }
 
-    fn load(&mut self, track: Arc<Track>) -> Result<LoadInfo, String> {
+    fn load(&mut self, track: Arc<Track>, crossfade_ms: u32) -> Result<LoadInfo, String> {
         let target = self.resolve().ok_or("no audio output device")?;
         let (rate, factor) = self.plan(&target, track.sample_rate);
-        let playing = if rate == track.sample_rate {
-            track.clone()
-        } else {
-            Arc::new(convert(&track, rate))
-        };
-        self.source = Some(track);
-        self.playing = Some(playing.clone());
-        if self.stream.is_none() || self.engine_rate != rate || self.factor != factor {
+        let rebuild = self.stream.is_none() || self.engine_rate != rate || self.factor != factor;
+        if rebuild {
+            // A new stream rate (bit-perfect switching) can't overlap two tracks: plain transition.
             self.engine_rate = rate;
             self.factor = factor;
             self.build_with_fallback(rate, factor)?;
         }
-        self.send(Cmd::Load(playing));
+        let crossfade_ms = if rebuild { 0 } else { crossfade_ms };
+        self.set_playing_track(track, crossfade_ms);
         Ok(LoadInfo {
             output: self.info(),
         })
@@ -871,22 +892,46 @@ impl Control {
             .map_or(src.sample_rate, |p| p.sample_rate);
         let target = self.resolve().ok_or("no audio output device")?;
         let (rate, factor) = self.plan(&target, src.sample_rate);
-        let playing = if rate == src.sample_rate {
-            src.clone()
-        } else {
-            Arc::new(convert(&src, rate))
-        };
-        self.playing = Some(playing.clone());
         self.engine_rate = rate;
         self.factor = factor;
         self.build_with_fallback(rate, factor)?;
-        self.send(Cmd::Load(playing));
-        let pos = (pos as f64 * rate as f64 / old_rate as f64).round() as usize;
+        self.set_playing_track(src, 0);
+        let pos = (pos as f64 * self.stream_rate as f64 / old_rate as f64).round() as usize;
         self.send(Cmd::Engine(EngineCmd::Seek { sample: pos }));
         if was_playing {
             self.send(Cmd::Engine(EngineCmd::Play));
         }
         Ok(())
+    }
+
+    /// Convert before DSP so the limiter and meters see the same samples sent to the OS.
+    fn set_playing_track(&mut self, source: Arc<Track>, crossfade_ms: u32) {
+        let playing = if source.sample_rate == self.stream_rate {
+            self.playback_peak_dbtp = None;
+            source.clone()
+        } else if let Some(prepared) = self.playing.as_ref().filter(|track| {
+            track.sample_rate == self.stream_rate
+                && self.source.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, &source))
+        }) {
+            prepared.clone()
+        } else {
+            let track = convert(&source, self.stream_rate);
+            let peak = track
+                .channels
+                .iter()
+                .map(|ch| measure_true_peak(ch, 4))
+                .fold(0.0, f64::max);
+            self.playback_peak_dbtp = Some(gain_to_db(peak)).filter(|db| db.is_finite());
+            Arc::new(track)
+        };
+        self.source = Some(source);
+        self.playing = Some(playing.clone());
+        if crossfade_ms > 0 && self.stream_rate > 0 {
+            let samples = (crossfade_ms as u64 * self.stream_rate as u64 / 1000) as usize;
+            self.send(Cmd::Crossfade(playing, samples));
+        } else {
+            self.send(Cmd::Load(playing));
+        }
     }
 
     fn release(&mut self) {
@@ -937,6 +982,7 @@ impl Control {
                     self.device_name
                 ));
                 self.unstartable = Some((self.device_name.clone(), Instant::now()));
+                self.factor = 1;
                 let r = self.build(rate);
                 if r.is_ok() {
                     self.error = Some(format!(
@@ -1066,7 +1112,7 @@ impl Control {
         let actual = platform::set_nominal_rate(&self.device_name, rate as f64);
         self.phys = platform::best_physical_format(&self.device_name, rate as f64);
         platform::trace(format!(
-            "engine {} Hz × {} = stream {rate} Hz · hardware format {:?}",
+            "base {} Hz × {} = engine and stream {rate} Hz · hardware format {:?}",
             self.engine_rate, self.factor, self.phys
         ));
         platform::trace(format!(
@@ -1076,12 +1122,12 @@ impl Control {
 
         // About 23 ms at the stream rate (1024 frames at 44.1/48 kHz, 2048 at 88.2/96 kHz):
         // ample for the real-time thread, short enough that controls feel immediate.
-        self.buffer_frames = if self.buffer_req == 0 {
+        self.buffer_frames = if self.buffer_ms == 0 {
             ((rate as f64 * 0.023).round() as u32)
                 .next_power_of_two()
                 .clamp(256, 8192)
         } else {
-            self.buffer_req.clamp(64, 8192)
+            ((rate as f64 * self.buffer_ms as f64 / 1000.0).round() as u32).clamp(64, 8192)
         };
         let audio_tx = if cfg!(target_os = "macos") {
             let (render, audio_tx) = self.make_renderer(rate as f64);
@@ -1188,20 +1234,12 @@ impl Control {
         e
     }
 
-    /// A render function owning a fresh engine: fills interleaved stereo f32 at `rate`
-    /// (the engine runs at rate / upsampling factor). Returns it and its command channel.
+    /// Render interleaved stereo at the stream rate.
     fn make_renderer(&self, rate: f64) -> (Box<dyn FnMut(&mut [f32]) + Send>, Sender<Cmd>) {
-        let l = self.factor.max(1) as usize;
-        let mut engine = self.make_engine(rate / l as f64);
-        // Engine blocks of BLOCK frames, each upsampled to BLOCK·l output frames.
+        let mut engine = self.make_engine(rate);
+        let mut analysis = self.mirror.output_analysis.then(|| OutputAnalysisTap::new(rate));
+        let mut analysis_visible = self.mirror.visible;
         const BLOCK: usize = 256;
-        let mut ups = [
-            StreamUpsampler::new(l, BLOCK),
-            StreamUpsampler::new(l, BLOCK),
-        ];
-        let mut ul = vec![0f32; BLOCK * l];
-        let mut ur = vec![0f32; BLOCK * l];
-        let (mut fifo_len, mut fifo_pos) = (0usize, 0usize);
         let (tx, rx) = mpsc::channel::<Cmd>();
         let mut sink = CallbackSink::new(self.telemetry.clone());
         let garbage = self.garbage_tx.clone();
@@ -1213,40 +1251,34 @@ impl Control {
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
                     Cmd::Load(t) => engine.load(t),
+                    Cmd::Crossfade(t, n) => engine.crossfade_to(t, n),
                     Cmd::Analyzer(a) => {
                         let _old = engine.set_analyzer(a); // small, rare
+                    }
+                    Cmd::Engine(EngineCmd::OutputAnalysis { enabled }) => {
+                        analysis = enabled.then(|| OutputAnalysisTap::new(rate));
+                    }
+                    Cmd::Engine(EngineCmd::Visible { visible }) => {
+                        analysis_visible = visible;
+                        engine.set_visuals_active(visible);
                     }
                     Cmd::Engine(c) => apply(&mut engine, c),
                     Cmd::Eq(s) => engine.set_eq(&s),
                 }
             }
             let frames_total = out.len() / 2;
-            let mut done = 0;
-            while done < frames_total {
-                if fifo_pos == fifo_len {
-                    let n = if l == 1 {
-                        (frames_total - done).min(BLOCK)
-                    } else {
-                        BLOCK
-                    };
-                    engine.render(&mut left[..n], &mut right[..n], &mut sink);
-                    if l == 1 {
-                        ul[..n].copy_from_slice(&left[..n]);
-                        ur[..n].copy_from_slice(&right[..n]);
-                    } else {
-                        ups[0].process(&left[..n], &mut ul[..n * l]);
-                        ups[1].process(&right[..n], &mut ur[..n * l]);
+            for block in out.chunks_mut(BLOCK * 2) {
+                let frames = block.len() / 2;
+                engine.render(&mut left[..frames], &mut right[..frames], &mut sink);
+                if analysis_visible {
+                    if let Some(tap) = &mut analysis {
+                        tap.push(&left[..frames], &right[..frames], |frame| sink.output_analysis(frame));
                     }
-                    fifo_len = n * l;
-                    fifo_pos = 0;
                 }
-                let take = (fifo_len - fifo_pos).min(frames_total - done);
-                for i in 0..take {
-                    out[2 * (done + i)] = ul[fifo_pos + i];
-                    out[2 * (done + i) + 1] = ur[fifo_pos + i];
+                for (i, stereo) in block.chunks_exact_mut(2).enumerate() {
+                    stereo[0] = left[i];
+                    stereo[1] = right[i];
                 }
-                fifo_pos += take;
-                done += take;
             }
             if let Some(t) = engine.take_retired() {
                 let _ = garbage.send(t);
@@ -1309,16 +1341,17 @@ impl Control {
             exclusive_held: self.exclusive_held,
             stream_rate: self.stream_rate,
             device_rate: platform::nominal_rate(&self.device_name).unwrap_or(0.0),
-            buffer_frames: self.buffer_frames,
+            buffer_frames: if self.buffer_fixed {
+                self.buffer_frames
+            } else {
+                platform::actual_buffer_frames(&self.device_name).unwrap_or(0)
+            },
             buffer_fixed: self.buffer_fixed,
             source_rate: self.source.as_ref().map_or(0, |s| s.sample_rate),
-            converted: matches!((&self.source, &self.playing), (Some(s), Some(p)) if s.sample_rate != p.sample_rate),
+            converted: self.source.as_ref().is_some_and(|s| s.sample_rate != self.engine_rate),
+            playback_peak_dbtp: self.playback_peak_dbtp,
             upsample: self.upsample,
-            engine_rate: if self.engine_rate > 0 {
-                self.engine_rate
-            } else {
-                self.stream_rate
-            },
+            engine_rate: self.stream_rate,
             upsample_factor: self.factor.max(1),
             device_bits: self.phys.map_or(0, |f| f.bits),
             device_float: self.phys.is_some_and(|f| f.float),
@@ -1359,7 +1392,7 @@ fn apply(engine: &mut Engine, c: EngineCmd) {
         } => engine.set_limiter(enabled, ceiling_dbtp),
         EngineCmd::Visible { visible } => engine.set_visuals_active(visible),
         EngineCmd::Crossfeed { level } => engine.set_crossfeed(CrossfeedLevel::from_index(level)),
-        EngineCmd::FftSize { .. } | EngineCmd::Eq { .. } => {}
+        EngineCmd::FftSize { .. } | EngineCmd::Eq { .. } | EngineCmd::OutputAnalysis { .. } => {}
     }
 }
 

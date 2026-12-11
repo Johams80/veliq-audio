@@ -1,4 +1,5 @@
 import { APP_CONFIG } from '../../config/app.config';
+import { isTauri } from '../../platform/tauri';
 import { oggDurationFromTail, parseMetadata, type TrackMetadata } from './metadata';
 
 export interface DecodedTrack {
@@ -16,9 +17,14 @@ export interface DecodedTrack {
 
 let nextId = 1;
 
-export function isSupportedFileName(name: string): boolean {
+export function supportedFileExtensions(native = isTauri()): readonly string[] {
+  const audio = APP_CONFIG.audio;
+  return [...audio.supportedExtensions, ...(native ? audio.nativeOnlyExtensions : audio.browserOnlyExtensions)];
+}
+
+export function isSupportedFileName(name: string, native = isTauri()): boolean {
   const ext = name.split('.').pop()?.toLowerCase() ?? '';
-  return (APP_CONFIG.audio.supportedExtensions as readonly string[]).includes(ext);
+  return supportedFileExtensions(native).includes(ext);
 }
 
 /**
@@ -37,6 +43,9 @@ export async function decodeFile(file: File, ctx: BaseAudioContext, metadata?: T
     audio = await ctx.decodeAudioData(bytes.slice(0));
   } catch (err) {
     throw new Error(`This browser cannot decode "${file.name}" (${meta.codec}). ${err instanceof Error ? err.message : ''}`.trim());
+  }
+  if (audio.numberOfChannels > 2) {
+    throw new Error(`“${file.name}” has ${audio.numberOfChannels} channels. VELIQ requires a mono or stereo file.`);
   }
   const channels: Float32Array[] = [];
   for (let c = 0; c < audio.numberOfChannels; c++) channels.push(audio.getChannelData(c).slice());

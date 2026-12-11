@@ -7,8 +7,8 @@ export const APP_CONFIG = {
   version: '0.1.0',
   configSchema: 1,
 
-  /** The only two screen modes that exist. */
-  screenModes: ['default', 'fullscreen'] as const,
+  /** The only screen modes that exist: the locked stage, fullscreen, and the mini player. */
+  screenModes: ['default', 'fullscreen', 'mini'] as const,
   screen: {
     /** `default` stage = this fraction of the display's available area. */
     defaultFraction: 0.82,
@@ -18,6 +18,8 @@ export const APP_CONFIG = {
     minHeight: 600,
     /** Below this display width the stage takes the whole viewport (phones). */
     compactBreakpoint: 820,
+    /** Mini player stage (CSS px). The native window shrinks to exactly this and stays on top. */
+    mini: { width: 520, height: 168 },
   },
 
   /** Top-level sections (AGENTS.md §2.3). */
@@ -41,7 +43,9 @@ export const APP_CONFIG = {
       { id: 'listening', label: 'Listening' },
     ],
     studio: [
-      { id: 'analysis', label: 'Analysis' },
+      { id: 'spectrogram', label: 'Spectrogram' },
+      { id: 'spectrum', label: 'Spectrum' },
+      { id: 'peakHold', label: 'Peak Hold' },
       { id: 'chain', label: 'Signal Path' },
     ],
     settings: [
@@ -54,11 +58,29 @@ export const APP_CONFIG = {
     ],
   } as const,
 
+  analyzeGraphs: {
+    spectrum: [
+      { id: 'fft', label: 'Live FFT' },
+      { id: 'octaves', label: 'Octave Bands' },
+      { id: 'vector', label: 'Vectorscope' },
+      { id: 'scope', label: 'Oscilloscope' },
+      { id: 'phase', label: 'Phase History' },
+    ],
+    peakHold: [
+      { id: 'output', label: 'Output Peaks' },
+      { id: 'frequency', label: 'Frequency Peaks' },
+      { id: 'loudness', label: 'Loudness' },
+      { id: 'source', label: 'Source Measurements' },
+    ],
+  } as const,
+
   audio: {
     /** A/B (Processed ↔ Raw Original) linear crossfade, in milliseconds. */
     abCrossfadeMs: 10,
     /** Click-free ramp used for pause, seek and A-B loop wrap. */
     declickMs: 4,
+    /** Longest track crossfade, seconds (0 = off, the default: tracks play untouched end to end). */
+    trackCrossfadeMaxSec: 15,
     fftSizes: [1024, 2048, 4096, 8192] as const,
     defaultFftSize: 4096,
     /** Analysis hop as a fraction of FFT size (75 % overlap). */
@@ -67,7 +89,7 @@ export const APP_CONFIG = {
     volume: { minDb: -60, maxDb: 0, defaultDb: 0 },
     limiter: {
       defaultEnabled: true,
-      defaultCeilingDbtp: -0.3,
+      defaultCeilingDbtp: -1,
       /** Selectable ceilings (dBTP). −1.0 leaves headroom for lossy encoders/DACs; −0.1 is the hottest safe setting. */
       ceilingOptions: [-1.0, -0.3, -0.1] as const,
       minCeilingDbtp: -6.0,
@@ -95,7 +117,9 @@ export const APP_CONFIG = {
         { lufs: -23, hint: 'Broadcast' },
       ] as const,
     },
-    supportedExtensions: ['wav', 'flac', 'mp3', 'ogg', 'oga', 'opus', 'm4a', 'aac', 'mp4'] as const,
+    nativeOnlyExtensions: ['aif', 'aiff', 'aifc'] as const,
+    browserOnlyExtensions: ['opus'] as const,
+    supportedExtensions: ['wav', 'flac', 'mp3', 'ogg', 'oga', 'm4a', 'aac', 'mp4'] as const,
   },
 
   /**
@@ -115,7 +139,9 @@ export const APP_CONFIG = {
     /** Analog VU calibration: a sine whose peak is at this dBFS reads 0 VU. */
     vuReferenceDbfs: -18,
     /** Fixed references offered in Settings; 'auto' follows the playback level. */
-    vuReferenceOptions: [-18, -14, -10],
+    vuReferenceOptions: [-18, -14, -10, -6, -3, 0],
+    /** Place estimated programme loudness below 0 VU in Auto mode. */
+    vuAutoHeadroomDb: 3,
     defaultVuReference: 'auto' as 'auto' | number,
     /** VU ballistics: step reaches 99 % of final reading in this time. */
     vuIntegrationMs: 300,

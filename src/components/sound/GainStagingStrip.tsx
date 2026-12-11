@@ -25,17 +25,17 @@ function Stage({ label, value, unit, note, tone }: StageProps) {
   );
 }
 
-/**
- * Source → normalize → result. All figures are measured (BS.1770 loudness and
- * 4× oversampled true peak), not estimated.
- */
+/** Source measurements and gain estimates for the Processed path. */
 export function GainStagingStrip() {
   const track = useEngineStore((s) => s.track);
   const staging = useEngineStore((s) => s.staging);
   const normalize = useEngineStore((s) => s.normalize);
+  const ab = useEngineStore((s) => s.ab);
 
   if (!track) return null;
   if (staging.sourceLufs === null) return <span className="muted small">Measuring this track…</span>;
+
+  if (ab === 'raw') return <span className="muted small">Original · limiter bypassed</span>;
 
   const clipped = staging.clipEvents > 0;
   const peak = staging.truePeakDbtp ?? staging.samplePeakDbfs;
@@ -59,15 +59,15 @@ export function GainStagingStrip() {
           !normalize.enabled
             ? 'mastered level kept'
             : normalize.mode === 'maxClean'
-              ? 'max clean: true peak raised to the limiter ceiling, no limiting'
-              : `${staging.headroomLimited ? `short of ${normalize.targetLufs} LUFS (limiting capped)` : `to ${normalize.targetLufs} LUFS`}${
-                  staging.limitingDb > 0.05 ? ` · limiter takes up to ${staging.limitingDb.toFixed(1)} dB off the peaks` : ' · no limiting'
+              ? 'max clean: gain follows measured true-peak headroom'
+              : `${staging.headroomLimited ? `short of ${normalize.targetLufs} LUFS (headroom capped)` : `to ${normalize.targetLufs} LUFS`}${
+                  staging.limitingDb > 0.05 ? ` · estimated reduction ${staging.limitingDb.toFixed(1)} dB` : ''
                 }`
         }
         tone={normalize.enabled && staging.headroomLimited ? 'active' : undefined}
       />
       <span className="gs__arrow" aria-hidden="true">›</span>
-      <Stage label="Result" value={num(staging.expectedLufs)} unit="LUFS" note={`peak ${num(staging.expectedPeakDbtp)} dBTP${staging.truePeakDbtp === null ? ' (sample peak + 1 dB margin until measured)' : ''}, worst case incl. tone`} />
+      <Stage label="Estimated" value={num(staging.expectedLufs)} unit="LUFS" note={`peak ${num(staging.expectedPeakDbtp)} dBTP, estimated from configured gain and tone`} />
     </div>
   );
 }

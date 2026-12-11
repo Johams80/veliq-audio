@@ -1,3 +1,4 @@
+import type { OutputAnalysisFrame } from '../telemetry/outputAnalysis';
 /**
  * Native engine adapter (Tauri v2 shell). The Rust engine in src-tauri does the
  * decoding, processing and output on the OS real-time audio thread; this class
@@ -18,7 +19,7 @@ import { sniffMetadata } from '../io/decode';
 import { diagnostics } from '../diagnostics/diagnostics';
 import { invoke, isTauri, listen, setNativeOutput, type NativeOutputInfo } from '../../platform/tauri';
 import { loadPersisted, savePersisted } from '../../state/persist';
-import type { AudioEngineAdapter, EngineEvents, LoadedTrackInfo, SignalPath, TelemetrySource } from './AudioEngineAdapter';
+import type { AudioEngineAdapter, EngineEvents, LoadedTrackInfo, LoadOptions, SignalPath, TelemetrySource } from './AudioEngineAdapter';
 import { buildLatency } from './latency';
 import type { AbMode, LatencyBreakdown } from './protocol';
 
@@ -34,7 +35,7 @@ interface LoadReply {
   durationSec: number;
   bitDepth: number | null;
   codec: string;
-  scan: { integratedLufs: number | null; samplePeakDbfs: number; clippedSamples: number; clipEvents: number; durationSec: number };
+  scan: { truePeakDbtp: number | null; integratedLufs: number | null; samplePeakDbfs: number; clippedSamples: number; clipEvents: number; durationSec: number };
   waveform: number[][];
   waveformBuckets: number;
   output: NativeOutputInfo;
@@ -43,6 +44,7 @@ interface LoadReply {
 interface TelemetryEvent {
   meter: number[];
   spectrum: number[] | null;
+  outputAnalysis?: (Omit<OutputAnalysisFrame, 'samples'> & { samples: number[] }) | null;
   position: number;
   playing: boolean;
   ended: number;
@@ -69,6 +71,7 @@ type EngineCmd =
   | { type: 'loop'; a: number; b: number; enabled: boolean }
   | { type: 'ab'; mode: AbMode }
   | { type: 'volume'; db: number }
+  | { type: 'outputAnalysis'; enabled: boolean }
   | { type: 'tone'; bassDb: number; trebleDb: number; balance: number }
   | { type: 'eq'; bands: EqBand[]; preampDb: number }
   | { type: 'crossfeed'; level: CrossfeedLevel }
@@ -116,6 +119,8 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
   private unlisten: (() => void)[] = [];
   private prefs: NativePrefs = loadPrefs();
   private info: NativeOutputInfo | null = null;
+  private outputAnalysis = false;
+  private analysisFrames: OutputAnalysisFrame[] = [];
   private meters: Float32Array[] = [];
   private columns: Float32Array[] = [];
   private pos = 0;
@@ -173,9 +178,9 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     diagnostics.attachNative(info);
   }
 
-  /** The buffer is chosen by the engine for each stream rate (about 23 ms); upsampling is on unless turned off. */
+  /** The buffer is chosen by the engine for each stream rate (about 23 ms); upsampling is opt-in. */
   private outputArgs() {
-    return { device: this.prefs.device, exclusive: this.prefs.exclusive, bufferFrames: 0, upsample: this.prefs.upsample ?? true };
+    return { device: this.prefs.device, exclusive: this.prefs.exclusive, bufferMs: this.prefs.bufferMs, upsample: this.prefs.upsample ?? false };
   }
 
   async setUpsample(on: boolean): Promise<void> {
@@ -213,6 +218,10 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
       this.columns.push(col);
       if (this.columns.length > MAX_QUEUED_COLUMNS) this.columns.shift();
     }
+    if (this.outputAnalysis && t.outputAnalysis) {
+      this.analysisFrames.push({ ...t.outputAnalysis, samples: Float32Array.from(t.outputAnalysis.samples) });
+      if (this.analysisFrames.length > 16) this.analysisFrames.shift();
+    }
     this.pos = t.position;
     this.playing = t.playing;
     if (t.latencySamples !== null) {
@@ -243,15 +252,22 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     });
   }
 
-  async load(file: File): Promise<LoadedTrackInfo> {
+  async load(file: File, opts: LoadOptions = {}): Promise<LoadedTrackInfo> {
     await this.ready;
     const meta = await sniffMetadata(file);
+    if (/opus/i.test(meta.codec)) throw new Error('The native decoder cannot play Opus. Use the web player in a browser with Opus support.');
     const bytes = new Uint8Array(await file.arrayBuffer());
     const id = ++this.seq;
     const ext = file.name.includes('.') ? (file.name.split('.').pop() ?? '') : '';
     diagnostics.log('track', `load #${id} (native decode)`);
     const r = await invoke<LoadReply>('load_track', bytes, {
-      headers: { 'x-track-id': String(id), 'x-ext': ext, 'x-buckets': String(WAVEFORM_BUCKETS) },
+      headers: {
+        'x-track-id': String(id),
+        'x-ext': ext,
+        'x-buckets': String(WAVEFORM_BUCKETS),
+        // The output overlaps the tracks only when it can stay at the same stream rate.
+        'x-crossfade-ms': String(Math.max(0, Math.round((opts.crossfadeSec ?? 0) * 1000))),
+      },
     });
     this.setInfo(r.output);
     this.current = { id, sourceRate: r.sampleRate, peaks: { buckets: r.waveformBuckets, channels: r.waveform.map((w) => Float32Array.from(w)) } };
@@ -261,6 +277,7 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     const { picture, ...metadata } = meta;
     this.artworkUrl = picture ? URL.createObjectURL(new Blob([picture.data as BlobPart], { type: picture.mime })) : null;
     const scan: QuickScan = {
+      truePeakDbtp: r.scan.truePeakDbtp ?? -Infinity,
       integratedLufs: r.scan.integratedLufs ?? -Infinity,
       samplePeakDbfs: r.scan.samplePeakDbfs,
       clippedSamples: r.scan.clippedSamples,
@@ -275,7 +292,7 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
       artworkUrl: this.artworkUrl,
       decodedRate: r.sampleRate,
       contextRate: r.output.streamRate,
-      resampledOnDecode: r.output.converted,
+      resampledOnDecode: false,
       durationSec: r.durationSec,
       frames: r.frames,
       sourceChannels: r.channels,
@@ -347,7 +364,7 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     try {
       const info = await invoke<NativeOutputInfo>('set_output', this.outputArgs());
       this.setInfo(info);
-      diagnostics.log('output', `native: “${info.deviceName}” · ${info.streamRate} Hz${info.upsampled ? ` (upsampled ${info.upsampleFactor}× from ${info.engineRate} Hz)` : ''}${info.deviceBits ? ` · ${info.deviceBits}-bit` : ''} · ${info.exclusiveHeld ? 'exclusive' : 'shared'} · buffer ${info.bufferFrames} frames`);
+      diagnostics.log('output', `native: “${info.deviceName}” · ${info.streamRate} Hz${info.upsampled ? ` (upsampled ${info.upsampleFactor}× from ${info.streamRate / info.upsampleFactor} Hz)` : ''}${info.deviceBits ? ` · ${info.deviceBits}-bit` : ''} · ${info.exclusiveHeld ? 'exclusive' : 'shared'} · buffer ${info.bufferFrames} frames`);
       if (info.error) this.emit('error', info.error);
       this.emit('latency');
     } catch (e) {
@@ -385,6 +402,15 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     await this.applyOutput();
   }
 
+  setOutputAnalysis(enabled: boolean): void {
+    if (this.outputAnalysis === enabled) return;
+    this.outputAnalysis = enabled;
+    this.analysisFrames = [];
+    void this.ready.then(() => {
+      if (this.outputAnalysis === enabled) void this.cmd({ type: 'outputAnalysis', enabled });
+    });
+  }
+
   telemetry(): TelemetrySource {
     return {
       drainMeters: (cb) => {
@@ -399,8 +425,13 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
         c.forEach((col) => cb(col, col.length));
         return c.length;
       },
+      drainOutputAnalysis: (cb) => {
+        const frames = this.analysisFrames;
+        this.analysisFrames = [];
+        frames.forEach(cb);
+      },
       positionSamples: () => this.pos,
-      // Meter frames and positions come from the engine, which runs at the file's rate.
+      // Meter frames and positions are in the engine's render rate.
       sampleRate: () => this.info?.engineRate || this.info?.streamRate || 44100,
       isPlaying: () => this.playing,
     };
@@ -420,7 +451,7 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
       contextRate: i?.streamRate || null,
       deviceRate: i && i.deviceRate > 0 ? i.deviceRate : null,
       osMixer: i ? (i.exclusiveHeld ? 'exclusive' : 'shared') : 'unknown',
-      baseLatencySec: i?.streamRate ? i.bufferFrames / i.streamRate : null,
+      baseLatencySec: i?.streamRate && i.bufferFrames > 0 ? i.bufferFrames / i.streamRate : null,
       outputLatencySec: null,
       chain: this.chain(),
       telemetry: 'native-ipc',

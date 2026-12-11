@@ -4,23 +4,37 @@ import { computeDefaultStage, computeLayout, nextScreenMode } from '../../src/pl
 import { isScreenMode, useUiStore } from '../../src/state/ui.store';
 import { contrastRatio, ensureContrast, THEME_DEFAULTS } from '../../src/config/theme';
 
-describe('two-mode screen state', () => {
-  it('only `default` and `fullscreen` exist', () => {
-    expect(APP_CONFIG.screenModes).toEqual(['default', 'fullscreen']);
+describe('screen modes', () => {
+  it('only `default`, `fullscreen` and `mini` exist', () => {
+    expect(APP_CONFIG.screenModes).toEqual(['default', 'fullscreen', 'mini']);
     expect(isScreenMode('default')).toBe(true);
     expect(isScreenMode('fullscreen')).toBe(true);
+    expect(isScreenMode('mini')).toBe(true);
     for (const bad of ['windowed', 'maximized', 'compact', '', null, 3]) expect(isScreenMode(bad)).toBe(false);
   });
 
-  it('the store rejects any third mode and toggles between the two', () => {
+  it('the store rejects unknown modes; the fullscreen toggle goes default ↔ fullscreen', () => {
     const s = useUiStore.getState();
     expect(s.screenMode).toBe('default');
     expect(() => s.setScreenMode('maximized' as never)).toThrow();
     s.setScreenMode('fullscreen');
     expect(useUiStore.getState().screenMode).toBe('fullscreen');
+    s.setScreenMode('mini');
+    expect(useUiStore.getState().screenMode).toBe('mini');
     s.setScreenMode('default');
     expect(nextScreenMode('default')).toBe('fullscreen');
     expect(nextScreenMode('fullscreen')).toBe('default');
+    expect(nextScreenMode('mini')).toBe('default');
+  });
+
+  it('the mini player is a fixed small stage, independent of the display', () => {
+    const { width, height } = APP_CONFIG.screen.mini;
+    const a = computeLayout('mini', { width: 2560, height: 1440 }, { width, height });
+    const b = computeLayout('mini', { width: 1280, height: 800 }, { width: 1920, height: 1080 });
+    expect(a.stage).toEqual({ width, height });
+    expect(b.stage).toEqual({ width, height });
+    expect(a.scale).toBe(1);
+    expect(b.scale).toBe(1);
   });
 
   it('default stage is proportional to the display and locked to the design aspect', () => {

@@ -32,7 +32,7 @@
 
    * **Zero Sidebars or Drawers:** Use top-level tabs (`Listen`, `Sound`, `Studio`, `Settings`) and contextual sub-tabs exclusively across all desktop, tablet, and mobile viewports.
 
-   * **Two Screen Modes Only:** `default` (sized proportionally to current device resolution with locked/non-adjustable dimensions) and `fullscreen`.
+   * **Three Screen Modes Only:** `default` (sized proportionally to current device resolution with locked/non-adjustable dimensions), `fullscreen`, and `mini` (a fixed small transport-only stage from `APP_CONFIG.screen.mini`; the native window shrinks to it and stays on top, browsers show it inside the page).
 
 4. **Tactile Hardware Controls (`src/components/hardware/`):**
 

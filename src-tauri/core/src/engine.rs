@@ -6,6 +6,10 @@
 //!     '- raw:       volume -> level-match gain -> delay (limiter latency)
 //!   -> A/B crossfade -> output + meters + spectrum
 //!
+//! Track crossfade (optional, off by default): `crossfade_to` keeps the outgoing track
+//! sounding from where it was while the new one starts, mixed at the source with
+//! equal-power gains (cos/sin). The outgoing track keeps its own normalize gain.
+//!
 //! With tone flat, normalize 0 dB, volume 0 dB and nothing over the ceiling,
 //! every output sample equals the source sample (tested bit-exact).
 //! Nothing here allocates while rendering.
@@ -74,7 +78,7 @@ impl EngineConfig {
             hop_fraction: 0.25,
             analyze_spectrum: true,
             limiter_enabled: true,
-            ceiling_dbtp: -0.3,
+            ceiling_dbtp: -1.0,
             lookahead_ms: 1.5,
             release_ms: 80.0,
             oversample: 4,
@@ -106,6 +110,14 @@ pub struct Engine {
     pub sample_rate: f64,
     source: Option<Arc<Track>>,
     retired: Option<Arc<Track>>,
+    /// Track crossfade: the outgoing track, its read position, its normalize gain, fade progress.
+    fade_source: Option<Arc<Track>>,
+    fade_retired: Option<Arc<Track>>,
+    fade_length: usize,
+    fade_pos: usize,
+    fade_gain: f64,
+    fade_index: usize,
+    fade_samples: usize,
     length: usize,
     pos: usize,
     playing: bool,
@@ -168,6 +180,13 @@ impl Engine {
             sample_rate: cfg.sample_rate,
             source: None,
             retired: None,
+            fade_source: None,
+            fade_retired: None,
+            fade_length: 0,
+            fade_pos: 0,
+            fade_gain: 1.0,
+            fade_index: 0,
+            fade_samples: 0,
             length: 0,
             pos: 0,
             playing: false,
@@ -239,7 +258,49 @@ impl Engine {
         self.swap_source(track);
     }
 
+    /// Start `track` now, crossfading out of the playing one over `samples` (capped by what is left
+    /// of it). When nothing is sounding (paused, mid-ramp, looping) this is a plain load + play.
+    pub fn crossfade_to(&mut self, track: Arc<Track>, samples: usize) {
+        let n = samples.min(self.length.saturating_sub(self.pos));
+        let sounding = self.playing
+            && matches!(self.pending, Pending::None)
+            && self.declick == self.declick_samples
+            && !self.loop_on;
+        if !sounding || n < self.declick_samples * 4 || track.is_empty() || self.fade_retired.is_some() {
+            self.load(track);
+            self.play();
+            return;
+        }
+        self.end_crossfade();
+        self.fade_source = self.source.replace(track);
+        self.fade_length = self.length;
+        self.fade_pos = self.pos;
+        self.fade_gain = self.gain;
+        self.fade_index = 0;
+        self.fade_samples = n;
+        self.length = self.source.as_ref().map_or(0, |t| t.len());
+        self.pos = 0;
+        self.loop_on = false;
+    }
+
+    /// True while two tracks are sounding together.
+    pub fn crossfading(&self) -> bool {
+        self.fade_samples > 0
+    }
+
+    fn end_crossfade(&mut self) {
+        if let Some(old) = self.fade_source.take() {
+            // Freed by the host, off the audio thread.
+            self.fade_retired = Some(old);
+        }
+        self.fade_length = 0;
+        self.fade_pos = 0;
+        self.fade_index = 0;
+        self.fade_samples = 0;
+    }
+
     fn swap_source(&mut self, track: Arc<Track>) {
+        self.end_crossfade();
         self.length = track.len();
         if let Some(old) = self.source.replace(track) {
             // Freeing ~80 MB of samples must not happen on the audio thread: the host collects it.
@@ -255,7 +316,7 @@ impl Engine {
 
     /// A track the engine no longer uses, for the host to drop off the audio thread.
     pub fn take_retired(&mut self) -> Option<Arc<Track>> {
-        self.retired.take()
+        self.retired.take().or_else(|| self.fade_retired.take())
     }
 
     pub fn play(&mut self) {
@@ -369,6 +430,7 @@ impl Engine {
 
     /// Test hook: jump all smoothing to its target.
     pub fn snap(&mut self) {
+        self.tone.snap();
         self.eq.snap();
         self.crossfeed.snap();
         self.volume = self.volume_target;
@@ -435,15 +497,38 @@ impl Engine {
                 } else if self.declick > self.declick_target {
                     self.declick -= 1;
                 }
+                let g = self.declick as f64 / self.declick_samples as f64;
                 if self.pos < self.length {
                     if let Some(t) = src.as_deref() {
-                        let g = self.declick as f64 / self.declick_samples as f64;
                         let c0 = &t.channels[0];
                         let c1 = t.channels.get(1).unwrap_or(c0);
                         l = c0[self.pos] as f64 * g;
                         r = c1[self.pos] as f64 * g;
                     }
                     self.pos += 1;
+                }
+                if self.fade_samples > 0 {
+                    // Equal-power track crossfade; the outgoing track keeps its own normalize gain.
+                    let t = (self.fade_index as f64 + 0.5) / self.fade_samples as f64;
+                    let g_in = (t * std::f64::consts::FRAC_PI_2).sin();
+                    l *= g_in;
+                    r *= g_in;
+                    if self.fade_pos < self.fade_length {
+                        if let Some(o) = self.fade_source.as_deref() {
+                            let o0 = &o.channels[0];
+                            let o1 = o.channels.get(1).unwrap_or(o0);
+                            let g_out = (t * std::f64::consts::FRAC_PI_2).cos()
+                                * g
+                                * (self.fade_gain / self.gain.max(1e-6));
+                            l += o0[self.fade_pos] as f64 * g_out;
+                            r += o1[self.fade_pos] as f64 * g_out;
+                        }
+                        self.fade_pos += 1;
+                    }
+                    self.fade_index += 1;
+                    if self.fade_index >= self.fade_samples {
+                        self.end_crossfade();
+                    }
                 }
                 let pending_none = matches!(self.pending, Pending::None);
                 if self.declick == 0 && self.declick_target == 0 {
@@ -495,9 +580,7 @@ impl Engine {
             // --- processed path: tone -> EQ -> normalize gain -> true-peak limiter
             frame[0] = l;
             frame[1] = r;
-            if !self.tone.is_flat() {
-                self.tone.process_frame(&mut frame);
-            }
+            self.tone.process_frame(&mut frame);
             if !self.eq.is_bypassed() {
                 self.eq.process_frame(&mut frame);
             }
@@ -610,6 +693,7 @@ impl Engine {
         match std::mem::replace(&mut self.pending, Pending::None) {
             Pending::Pause => self.playing = false,
             Pending::Jump(to) => {
+                self.end_crossfade(); // a seek lands in the new track only
                 self.pos = to;
                 self.declick_target = self.declick_samples;
             }

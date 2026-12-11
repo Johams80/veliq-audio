@@ -51,6 +51,15 @@ export function ParametricEqPanel() {
           </span>
         )}
         <span className="spacer" />
+        <button
+          type="button"
+          className="btn btn--small"
+          onClick={() => setNaming(eq.preset?.startsWith('user:') ? (eq.presetName ?? '') : '')}
+          disabled={eq.bands.length === 0}
+          title={eq.bands.length === 0 ? 'Add a band or pick a preset first' : 'Save the current bands, pre-amp and auto pre-amp as your own preset'}
+        >
+          Save preset
+        </button>
         <button type="button" className="btn btn--small" onClick={() => addEqBand()} disabled={eq.bands.length >= EQ_MAX_BANDS}>
           + Band
         </button>
@@ -91,7 +100,10 @@ export function ParametricEqPanel() {
           >
             <input autoFocus value={naming} placeholder="Preset name" maxLength={40} onChange={(e) => setNaming(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setNaming(null)} aria-label="Preset name" />
             <button type="submit" className="btn btn--small">
-              Save
+              {userPresets.some((p) => p.name.toLowerCase() === (naming.trim() || 'My preset').toLowerCase()) ? 'Update' : 'Save'}
+            </button>
+            <button type="button" className="btn btn--small btn--ghost" onClick={() => setNaming(null)}>
+              Cancel
             </button>
           </form>
         )}

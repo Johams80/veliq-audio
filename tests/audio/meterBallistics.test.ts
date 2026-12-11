@@ -101,12 +101,26 @@ describe('VU reference', () => {
     expect(vu.vu).toBeCloseTo(8, 1);
   });
 
-  it('auto follows the playback level; fixed settings win', () => {
-    const ctx = { normalize: true, targetLufs: -10, sourceLufs: -7.6 };
-    expect(resolveVuReferenceDbfs('auto', ctx)).toBe(-10);
-    expect(resolveVuReferenceDbfs('auto', { ...ctx, normalize: false })).toBe(-8);
-    expect(resolveVuReferenceDbfs('auto', { ...ctx, normalize: false, sourceLufs: null })).toBe(-18);
-    expect(resolveVuReferenceDbfs('auto', { ...ctx, normalize: false, sourceLufs: -40 })).toBe(-24);
-    expect(resolveVuReferenceDbfs(-18, ctx)).toBe(-18);
+  it('auto leaves 3 dB above the estimated playback level', () => {
+    expect(resolveVuReferenceDbfs('auto', -10)).toBe(-7);
+    expect(resolveVuReferenceDbfs('auto', -7.6)).toBe(-5);
+    expect(resolveVuReferenceDbfs('auto', -4)).toBe(-1);
+  });
+
+  it('moves a hot signal out of the red with a higher reference', () => {
+    const vu = new VuBallistics();
+    vu.setReferenceDbfs(-10);
+    feedSine(vu, -7, 2);
+    expect(vu.vu).toBeCloseTo(3, 1);
+    vu.setReferenceDbfs(-6);
+    expect(vu.vu).toBeCloseTo(-1, 1);
+  });
+
+  it('bounds auto reference and applies fixed settings directly', () => {
+    expect(resolveVuReferenceDbfs('auto', null)).toBe(-18);
+    expect(resolveVuReferenceDbfs('auto', -40)).toBe(-24);
+    expect(resolveVuReferenceDbfs('auto', -1)).toBe(0);
+    expect(resolveVuReferenceDbfs(-18, -7.6)).toBe(-18);
+    expect(resolveVuReferenceDbfs(0, -7.6)).toBe(0);
   });
 });

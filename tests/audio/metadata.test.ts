@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseMetadata } from '../../src/audio/io/metadata';
+import { isSupportedFileName } from '../../src/audio/io/decode';
 
 class Bytes {
   private parts: number[] = [];
@@ -36,6 +37,21 @@ function flac(sampleRate: number, bits: number, channels: number): ArrayBuffer {
 }
 
 describe('container metadata parser', () => {
+  it('AIFF COMM: reports 44.1 kHz / 24-bit PCM and duration', () => {
+    const aiff = new Bytes().str('FORM').u32be(30).str('AIFF').str('COMM').u32be(18)
+      .u16be(2).u32be(44_100).u16be(24).u16be(0x400e).u32be(0xac44_0000).u32be(0);
+    expect(parseMetadata(aiff.buffer())).toMatchObject({
+      container: 'aiff', codec: 'PCM', sampleRate: 44_100, bitDepth: 24, channels: 2, lossless: true, durationSec: 1,
+    });
+  });
+
+  it('offers AIFF in the native app and Opus in the web player', () => {
+    expect(isSupportedFileName('Song.AIF', true)).toBe(true);
+    expect(isSupportedFileName('Song.aiff', false)).toBe(false);
+    expect(isSupportedFileName('Song.opus', true)).toBe(false);
+    expect(isSupportedFileName('Song.opus', false)).toBe(true);
+  });
+
   it('WAV: 24-bit / 96 kHz / stereo with INFO title', () => {
     const m = parseMetadata(wav(96000, 24, 2, 'Test Tone'));
     expect(m).toMatchObject({ container: 'wav', codec: 'PCM', sampleRate: 96000, bitDepth: 24, channels: 2, lossless: true, title: 'Test Tone' });

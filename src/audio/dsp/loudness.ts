@@ -120,7 +120,7 @@ function gatedMeanPower(powers: Float64Array, relativeGateLu: number): number {
   return rel.reduce((a, b) => a + b, 0) / rel.length;
 }
 
-export function analyzeLoudness(channelsIn: Float32Array[], sampleRate: number): LoudnessReport {
+export function analyzeLoudness(channelsIn: Float32Array[], sampleRate: number, measuredPeakDbtp?: number): LoudnessReport {
   const channels = channelsIn.length;
   const length = channelsIn[0]?.length ?? 0;
   const [shelf, hp] = kWeighting(sampleRate);
@@ -160,8 +160,7 @@ export function analyzeLoudness(channelsIn: Float32Array[], sampleRate: number):
       if (a > samplePeak) samplePeak = a;
       sumSq += ch[i] * ch[i];
     }
-    const tp = measureTruePeak(ch);
-    if (tp > truePeak) truePeak = tp;
+    if (measuredPeakDbtp === undefined) truePeak = Math.max(truePeak, measureTruePeak(ch));
   }
   const rmsDbfs = powerToDb(sumSq / Math.max(1, length * channels));
   const samplePeakDbfs = gainToDb(samplePeak);
@@ -172,7 +171,7 @@ export function analyzeLoudness(channelsIn: Float32Array[], sampleRate: number):
     integratedLufs,
     loudnessRangeLu,
     samplePeakDbfs,
-    truePeakDbtp: gainToDb(Math.max(truePeak, samplePeak)),
+    truePeakDbtp: measuredPeakDbtp ?? gainToDb(Math.max(truePeak, samplePeak)),
     rmsDbfs,
     crestFactorDb,
     durationSec: length / sampleRate,
@@ -180,6 +179,7 @@ export function analyzeLoudness(channelsIn: Float32Array[], sampleRate: number):
 }
 
 export interface QuickScan {
+  truePeakDbtp: number;
   integratedLufs: number;
   samplePeakDbfs: number;
   /** Samples sitting at full scale in runs of ≥ 3 (likely hard clipping in the source). */
@@ -191,8 +191,7 @@ export interface QuickScan {
 
 /**
  * Fast pre-playback scan: gated integrated loudness (BS.1770-4), sample peak
- * and hard-clip detection. No oversampling, so it is quick enough to run
- * before playback starts; true peak / LRA follow in the full analysis.
+ * and hard-clip detection, with oversampled true peak for safe gain staging.
  */
 export function quickScan(channelsIn: Float32Array[], sampleRate: number): QuickScan {
   const channels = channelsIn.length;
@@ -207,10 +206,12 @@ export function quickScan(channelsIn: Float32Array[], sampleRate: number): Quick
   const gated = gatedMeanPower(blockPowers(weighted, sampleRate, 0.4, 0.75, channels), -10);
 
   let peak = 0;
+  let truePeak = 0;
   let clipped = 0;
   let events = 0;
   const FULL = 0.9999; // decoded float: clipped masters sit at (or a hair under) ±1.0
   for (const ch of channelsIn) {
+    truePeak = Math.max(truePeak, measureTruePeak(ch));
     let run = 0;
     for (let i = 0; i < ch.length; i++) {
       const a = Math.abs(ch[i]);
@@ -232,6 +233,7 @@ export function quickScan(channelsIn: Float32Array[], sampleRate: number): Quick
   return {
     integratedLufs: gated > 0 ? lufs(gated) : -Infinity,
     samplePeakDbfs: gainToDb(peak),
+    truePeakDbtp: gainToDb(Math.max(peak, truePeak)),
     clippedSamples: clipped,
     clipEvents: events,
     durationSec: length / sampleRate,

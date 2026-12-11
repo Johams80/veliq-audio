@@ -71,6 +71,38 @@ describe('shell: tabs only, zero sidebars/drawers', () => {
     });
   }
 
+  it('navigates Analyze graphs by keyboard and remembers the selected graph per section', async () => {
+    await renderApp();
+    const main = screen.getByRole('tablist', { name: 'Main sections' });
+    fireEvent.click(within(main).getByRole('tab', { name: 'Analyze' }));
+    const analyze = screen.getByRole('tablist', { name: 'Analyze views' });
+    fireEvent.click(within(analyze).getByRole('tab', { name: 'Spectrogram' }));
+    const spectrogram = within(screen.getByRole('tabpanel', { name: 'Spectrogram' }));
+    expect(spectrogram.queryByRole('tablist')).toBeNull();
+    const liveSpectrogram = spectrogram.getByRole('heading', { name: 'Live spectrogram' });
+    const waveform = spectrogram.getByRole('heading', { name: 'Source waveform' });
+    expect(liveSpectrogram.compareDocumentPosition(waveform) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(within(analyze).getByRole('tab', { name: 'Spectrum' }));
+
+    const graphs = within(screen.getByRole('tablist', { name: 'Spectrum graphs' }));
+    expect(graphs.getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
+      'Live FFT', 'Octave Bands', 'Vectorscope', 'Oscilloscope', 'Phase History',
+    ]);
+    const live = graphs.getByRole('tab', { name: 'Live FFT', selected: true });
+    fireEvent.keyDown(live, { key: 'ArrowRight' });
+    const octaves = graphs.getByRole('tab', { name: 'Octave Bands', selected: true });
+    expect(document.activeElement).toBe(octaves);
+    const panel = screen.getByRole('tabpanel', { name: 'Octave Bands' });
+    expect(octaves.getAttribute('aria-controls')).toBe(panel.id);
+    expect(screen.queryByRole('img', { name: /live FFT spectrum/i })).toBeNull();
+
+    fireEvent.click(within(analyze).getByRole('tab', { name: 'Signal Path' }));
+    expect(screen.queryByRole('tablist', { name: /graphs/ })).toBeNull();
+    fireEvent.click(within(analyze).getByRole('tab', { name: 'Spectrum' }));
+    expect(screen.getByRole('tabpanel', { name: 'Octave Bands' })).toBeTruthy();
+  });
+
   it('arrow keys move between top-level tabs', async () => {
     await renderApp();
     const main = screen.getByRole('tablist', { name: 'Main sections' });

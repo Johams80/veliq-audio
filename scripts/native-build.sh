@@ -60,5 +60,5 @@ printf 'VELIQ_BUILD_RESULT=ok\n'
 
 if [ "$MODE" = "dev" ]; then
   step "Launching VELIQ (close the window or press Ctrl+C here to stop)"
-  npx --yes @tauri-apps/cli@^2 dev
+  npx --yes @tauri-apps/cli@^2 dev --no-watch
 fi

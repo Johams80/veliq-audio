@@ -38,6 +38,7 @@ export function TrackTable({ scope }: TrackTableProps) {
   const loudness = useLibraryStore((s) => s.loudness);
   const currentId = useLibraryStore((s) => s.currentId);
   const scanning = useLibraryStore((s) => s.scanning);
+  const storageStatus = useLibraryStore((s) => s.storageStatus);
   const skipped = useLibraryStore((s) => s.skipped);
   const playItem = useEngineStore((s) => s.playItem);
   const [query, setQuery] = useState('');
@@ -116,6 +117,10 @@ export function TrackTable({ scope }: TrackTableProps) {
           )}
         </span>
       </header>
+      {scope === 'all' && storageStatus === 'saving' && <p className="muted small" role="status">Saving library…</p>}
+      {scope === 'all' && storageStatus === 'unavailable' && (
+        <p className="notice small" role="alert">Library storage is unavailable. Recent imports may need to be added again.</p>
+      )}
 
       <div className="toolbar">
         <input className="search" type="search" placeholder="Search tracks, artists, albums…" value={query} onChange={(e) => (setQuery(e.target.value), setPage(0))} aria-label="Search" />

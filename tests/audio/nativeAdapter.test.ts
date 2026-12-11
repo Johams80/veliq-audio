@@ -27,7 +27,8 @@ const info = (over: Partial<NativeOutputInfo> = {}): NativeOutputInfo => ({
   bufferFixed: true,
   sourceRate: 44100,
   converted: false,
-  upsample: true,
+  playbackPeakDbtp: null,
+  upsample: false,
   upsampled: false,
   engineRate: 44100,
   upsampleFactor: 1,
@@ -57,7 +58,7 @@ const fake = {
           durationSec: 3,
           bitDepth: 24,
           codec: 'flac',
-          scan: { integratedLufs: -14.2, samplePeakDbfs: -1.1, clippedSamples: 0, clipEvents: 0, durationSec: 3 },
+          scan: { truePeakDbtp: -1, integratedLufs: -14.2, samplePeakDbfs: -1.1, clippedSamples: 0, clipEvents: 0, durationSec: 3 },
           waveform: [
             [-0.5, 0.5],
             [-0.4, 0.4],
@@ -108,7 +109,7 @@ describe('TauriNativeAdapter (mock bridge)', () => {
     calls.length = 0;
     const a = await adapter();
     expect(calls[0].cmd).toBe('set_output');
-    expect(calls[0].args).toEqual({ device: null, exclusive: false, bufferFrames: 0, upsample: true });
+    expect(calls[0].args).toEqual({ device: null, exclusive: false, bufferMs: 0, upsample: false });
     const t = await a.load(wavFile());
     const load = calls.find((c) => c.cmd === 'load_track')!;
     expect(load.args).toBeInstanceOf(Uint8Array);
@@ -119,6 +120,14 @@ describe('TauriNativeAdapter (mock bridge)', () => {
     expect(t.resampledOnDecode).toBe(false);
     expect(t.scan?.integratedLufs).toBe(-14.2);
     expect(t.metadata.sampleRate).toBe(96000);
+  });
+
+  it('passes a native buffer request in milliseconds for rate-specific sizing', async () => {
+    const a = await adapter();
+    calls.length = 0;
+    a.setOutputBuffer(50);
+    expect(a.outputBuffer).toBe(50);
+    expect(calls.find((c) => c.cmd === 'set_output')?.args).toMatchObject({ bufferMs: 50 });
   });
 
   it('sends engine commands in the shapes the Rust side deserializes', async () => {
@@ -250,7 +259,8 @@ describe('IPC contract with the Rust engine', () => {
 
   it('every engine command the UI sends exists on the Rust side', () => {
     const tsTypes = [...ts.matchAll(/\| \{ type: '([a-zA-Z]+)'/g)].map((m) => m[1]);
-    const enumBody = rust.slice(rust.indexOf('pub enum EngineCmd'), rust.indexOf('}', rust.indexOf('pub enum EngineCmd')));
+    const start = rust.indexOf('pub enum EngineCmd');
+    const enumBody = rust.slice(start, rust.indexOf('\n}', start));
     const rustVariants = [...enumBody.matchAll(/^\s+([A-Z][A-Za-z]+)/gm)].map((m) => m[1].charAt(0).toLowerCase() + m[1].slice(1));
     expect(tsTypes.length).toBeGreaterThan(8);
     expect(new Set(tsTypes)).toEqual(new Set(rustVariants));

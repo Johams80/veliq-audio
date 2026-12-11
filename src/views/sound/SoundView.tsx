@@ -1,8 +1,8 @@
+import { BASS_HZ, TREBLE_HZ, shelfMidpoint } from '../../audio/dsp/toneControl';
 import { ParametricEqPanel } from '../../components/sound/ParametricEqPanel';
 import { ListeningPanel } from '../../components/sound/ListeningPanel';
 import { useUiStore } from '../../state/ui.store';
 import { HardwareKnob } from '../../components/hardware/HardwareKnob';
-import { STAGING_LIMITS } from '../../audio/engine/gainStaging';
 import { HardwareMeter } from '../../components/hardware/HardwareMeter';
 import { PresetSelector } from '../../components/hardware/PresetSelector';
 import { CEILING_PRESETS, MODE_PRESETS, TARGET_PRESETS } from '../../components/hardware/presets';
@@ -41,10 +41,13 @@ function SoundLevelsView() {
   const track = useEngineStore((s) => s.track);
   const analysis = useEngineStore((s) => s.analysis);
   const tone = useEngineStore((s) => s.tone);
+  const toneRate = useEngineStore((s) => s.native?.engineRate || s.signalPath?.contextRate);
+  const trebleHz = toneRate ? shelfMidpoint(TREBLE_HZ, toneRate) : TREBLE_HZ;
   const setTone = useEngineStore((s) => s.setTone);
   const normalize = useEngineStore((s) => s.normalize);
   const setNormalize = useEngineStore((s) => s.setNormalize);
   const limiterEnabled = useEngineStore((s) => s.limiterEnabled);
+  const ab = useEngineStore((s) => s.ab);
   const setLimiterEnabled = useEngineStore((s) => s.setLimiterEnabled);
   const ceiling = useEngineStore((s) => s.ceilingDbtp);
   const setCeiling = useEngineStore((s) => s.setCeilingDbtp);
@@ -86,7 +89,7 @@ function SoundLevelsView() {
           </div>
           <div className="levels__side">
             <HardwareMeter variant="master" label="Peak / RMS" mode="bar" width={96} fill />
-            <HardwareMeter variant="gr" label="Limiter GR" grRangeDb={12} width={68} fill />
+            {ab === 'processed' && limiterEnabled && <HardwareMeter variant="gr" label="Live limiter GR" grRangeDb={12} width={68} fill />}
           </div>
         </div>
       </section>
@@ -101,8 +104,8 @@ function SoundLevelsView() {
             </button>
           </header>
           <div className="knob-row">
-            <HardwareKnob label="Bass" value={tone.bassDb} min={-12} max={12} defaultValue={0} step={0.5} size={100} onChange={(v) => setTone({ bassDb: v })} format={(v) => `${signed(v)} dB`} description="Low shelf at 105 Hz." />
-            <HardwareKnob label="Treble" value={tone.trebleDb} min={-12} max={12} defaultValue={0} step={0.5} size={100} onChange={(v) => setTone({ trebleDb: v })} format={(v) => `${signed(v)} dB`} description="High shelf at 9 kHz." />
+            <HardwareKnob label="Bass" value={tone.bassDb} min={-12} max={12} defaultValue={0} step={0.5} size={100} onChange={(v) => setTone({ bassDb: v })} format={(v) => `${signed(v)} dB`} description={`Low-shelf midpoint at ${BASS_HZ} Hz.`} />
+            <HardwareKnob label="Treble" value={tone.trebleDb} min={-12} max={12} defaultValue={0} step={0.5} size={100} onChange={(v) => setTone({ trebleDb: v })} format={(v) => `${signed(v)} dB`} description={`High-shelf midpoint at ${trebleHz / 1000} kHz.`} />
             <HardwareKnob
               label="Balance"
               value={tone.balance}
@@ -117,7 +120,7 @@ function SoundLevelsView() {
               description="Left/right balance; centre leaves both channels at full level."
             />
           </div>
-          <p className="muted small">Flat settings bypass these filters entirely, so the signal is untouched.</p>
+          <p className="muted small">{ab === 'raw' ? 'Original bypasses tone. Select Processed to hear these controls.' : `Bass ${BASS_HZ} Hz and treble ${trebleHz / 1000} kHz shelf midpoints. At 0 dB, each shelf is neutral.`}</p>
         </section>
 
         <section className="card">
@@ -145,7 +148,7 @@ function SoundLevelsView() {
             <div className="setting-row">
               <div>
                 <div className="setting-row__label">True-peak limiter</div>
-                <div className="muted small">Holds every peak at the ceiling (4× oversampled, look-ahead). In Target mode it shaves the peaks a loud target pushes over; in Max clean it only catches inter-sample overs.</div>
+                <div className="muted small">4× oversampled look-ahead protection on the Processed path. Original bypasses peak protection.</div>
               </div>
               <OnOff label="Limiter" value={limiterEnabled} onChange={setLimiterEnabled} />
               <div className="setting-row__presets">
@@ -155,7 +158,7 @@ function SoundLevelsView() {
 
             </div>
           </div>
-          <p className="muted small">Target brings every song to the chosen loudness; the limiter shaves the peaks (up to 8 dB) so nothing clips. Max clean is the purist option: as loud as each song goes with zero limiting at flat tone, so quieter masters stay quieter. Raising bass or treble never turns the song down; the limiter catches any peaks a boost adds.</p>
+          <p className="muted small">Target applies gain up to the chosen loudness where measured headroom allows. Max clean uses the available true-peak headroom. The limiter catches peaks from optional processing.</p>
         </section>
       </div>
     </div>
@@ -168,11 +171,14 @@ function normalizeSummary(n: EngineState['normalize'], st: EngineState['staging'
   const g = `${n.gainDb >= 0 ? '+' : ''}${n.gainDb.toFixed(1)} dB`;
   if (n.mode === 'maxClean') {
     if (st.expectedPeakDbtp === null) return 'Waiting for this track’s peak measurement…';
-    return `${g} · peaks at ${st.expectedPeakDbtp.toFixed(1)} dBTP: as loud as this song goes with no limiting`;
+    return `${g} · estimated peak ${st.expectedPeakDbtp.toFixed(1)} dBTP`;
   }
   if (st.sourceLufs === null) return 'Waiting for this track’s loudness measurement…';
-  const lim = st.limitingDb > 0.05 ? ` · limiter takes up to ${st.limitingDb.toFixed(1)} dB off the peaks` : ' · no limiting needed';
-  return st.headroomLimited
-    ? `${st.sourceLufs.toFixed(1)} → ${(st.expectedLufs ?? st.sourceLufs).toFixed(1)} LUFS (${g})${lim} · stops short of ${n.targetLufs}: more would need over ${STAGING_LIMITS.maxLimitingDb} dB of limiting`
-    : `${st.sourceLufs.toFixed(1)} → ${n.targetLufs} LUFS (${g})${lim}`;
+  let target = '';
+  if (st.headroomLimited) {
+    const peaks = st.truePeakDbtp !== null ? ` (peaks already at ${st.truePeakDbtp > 0 ? '+' : ''}${st.truePeakDbtp.toFixed(1)} dBTP)` : '';
+    target = ` · short of ${n.targetLufs} LUFS: no clean headroom left${peaks}`;
+  }
+  const limiting = st.limitingDb > 0.05 ? ` · limiter holds ${st.limitingDb.toFixed(1)} dB of overs` : '';
+  return `${st.sourceLufs.toFixed(1)} → ${(st.expectedLufs ?? st.sourceLufs).toFixed(1)} LUFS (${g})${target}${limiting}`;
 }

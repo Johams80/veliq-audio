@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
 import { APP_CONFIG } from '../../config/app.config';
 import { telemetryHub } from '../../audio/telemetry/telemetryHub';
+import { useEngineStore } from '../../state/engine.store';
 import { parseHex } from '../../config/theme';
 import { themeColors, useCanvasSurface } from './useCanvas';
 
@@ -70,7 +71,6 @@ export function buildLut(): Uint8ClampedArray {
  */
 export function SpectrogramCanvas({ height }: { height?: number }) {
   const { canvasRef, surface } = useCanvasSurface();
-  const offscreen = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     let rowMap: RowMap | null = null;
@@ -81,7 +81,6 @@ export function SpectrogramCanvas({ height }: { height?: number }) {
     let frame = 0;
 
     const off = document.createElement('canvas');
-    offscreen.current = off;
     const octx = off.getContext('2d');
 
     const offSpec = telemetryHub.onSpectrum((col, bins, rate) => {
@@ -121,10 +120,11 @@ export function SpectrogramCanvas({ height }: { height?: number }) {
               db = -Infinity;
               for (let b = rowMap.lo[y]; b <= rowMap.hi[y]; b++) if (p.col[b] > db) db = p.col[b];
             } else {
-              const a = p.col[rowMap.lo[y]];
-              db = a + (p.col[rowMap.hi[y]] - a) * rowMap.frac[y];
+              const a = Math.max(S.floorDb, p.col[rowMap.lo[y]]);
+              const b = Math.max(S.floorDb, p.col[rowMap.hi[y]]);
+              db = a + (b - a) * rowMap.frac[y];
             }
-            const v = Math.max(0, Math.min(255, Math.round(((db - S.floorDb) / span) * 255)));
+            const v = Number.isFinite(db) ? Math.max(0, Math.min(255, Math.round(((db - S.floorDb) / span) * 255))) : 0;
             d[y * 4] = lut[v * 3];
             d[y * 4 + 1] = lut[v * 3 + 1];
             d[y * 4 + 2] = lut[v * 3 + 2];
@@ -161,4 +161,49 @@ export function SpectrogramCanvas({ height }: { height?: number }) {
   }, [surface]);
 
   return <canvas ref={canvasRef} className={`viz-canvas${height ? '' : ' viz-canvas--fill'}`} style={height ? { height } : undefined} role="img" aria-label="Logarithmic spectrogram of the output signal" />;
+}
+
+
+/** Paint the color key from the exact same palette as the spectrogram. */
+export function SpectrogramLegend() {
+  const { canvasRef, surface } = useCanvasSurface();
+  const unit = useEngineStore((s) => s.signalPath?.spectrumSource === 'analyser-node' ? 'dB' : 'dBFS');
+  useEffect(() => {
+    let previous = '';
+    return telemetryHub.onFrame(() => {
+      const s = surface.current;
+      if (!s) return;
+      const colors = themeColors();
+      const key = `${s.width}:${s.height}:${s.dpr}:${colors.base}:${colors.primary}:${colors.secondary}:${colors.muted}`;
+      if (previous === key) return;
+      previous = key;
+      const lut = buildLut();
+      const { ctx, width, height } = s;
+      const left = 14;
+      const right = width - 14;
+      const gradient = ctx.createLinearGradient(left, 0, right, 0);
+      for (let i = 0; i <= 16; i++) {
+        const offset = Math.round(i * 255 / 16) * 3;
+        gradient.addColorStop(i / 16, `rgb(${lut[offset]}, ${lut[offset + 1]}, ${lut[offset + 2]})`);
+      }
+      ctx.clearRect(0, 0, width, height);
+      ctx.fillStyle = gradient;
+      ctx.fillRect(left, 3, right - left, 7);
+      ctx.fillStyle = colors.muted;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.font = '10px ui-monospace, monospace';
+      for (let i = 0; i <= 4; i++) {
+        const x = left + i * (right - left) / 4;
+        ctx.fillRect(x, 10, 1, 3);
+        ctx.fillText(String(S.floorDb + i * (S.ceilDb - S.floorDb) / 4), x, height - 6);
+      }
+    });
+  }, [surface]);
+  return (
+    <div className="spectro-legend small muted">
+      <span>Frequency (Hz) · Level ({unit})</span>
+      <canvas ref={canvasRef} role="img" aria-label={`Spectrogram color scale from minus 120 to 0 ${unit}`} />
+    </div>
+  );
 }

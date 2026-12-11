@@ -89,10 +89,11 @@ describe('Truthful capability registry', () => {
     expect(status(e, 'dsp.limiter')).toBe('UNSUPPORTED_ON_PLATFORM');
   });
 
-  it('folder import is best-effort and says it is not remembered across visits', () => {
+  it('folder import reports local track copies and manual re-import for new files', () => {
     const c = capabilityById(detectCapabilities(env()), 'library.folders');
     expect(c?.status).toBe('BEST_EFFORT_BROWSER');
-    expect(c?.detail).toMatch(/cannot remember/);
+    expect(c?.detail).toMatch(/saves copies of imported tracks/);
+    expect(c?.detail).toMatch(/Re-import the folder/);
     expect(status(env({ hasDirectoryInput: false, hasEntriesApi: false }), 'library.folders')).toBe('UNSUPPORTED_ON_PLATFORM');
   });
 

@@ -1,3 +1,4 @@
+import type { OutputAnalysisFrame } from '../telemetry/outputAnalysis';
 import type { CrossfeedLevel } from '../dsp/crossfeed';
 import type { EqBand } from '../dsp/parametricEq';
 import type { RingBuffers } from '../telemetry/ringBuffer';
@@ -14,7 +15,7 @@ export type EngineCommand =
       state: ArrayBufferLike;
       config: EngineCoreConfig;
     }
-  | { type: 'load'; channels: Float32Array[]; trackId: number }
+  | { type: 'load'; channels: Float32Array[]; trackId: number; /** > 0: start now, crossfading out of the playing track. */ crossfadeSamples?: number }
   | { type: 'play' }
   | { type: 'pause' }
   | { type: 'seek'; sample: number }
@@ -25,6 +26,7 @@ export type EngineCommand =
   | { type: 'fftSize'; size: number }
   /** Page hidden: skip the visualizer FFT on the audio thread (nothing is drawing it). */
   | { type: 'visible'; visible: boolean }
+  | { type: 'outputAnalysis'; enabled: boolean }
   | { type: 'tone'; bassDb: number; trebleDb: number; balance: number }
   | { type: 'eq'; bands: EqBand[]; preampDb: number }
   | { type: 'crossfeed'; level: CrossfeedLevel }
@@ -40,6 +42,7 @@ export type EngineEvent =
   | { type: 'latency'; latency: LatencyBreakdown }
   | { type: 'loaded'; trackId: number; frames: number; sourceChannels: number }
   | { type: 'ended' }
+  | { type: 'outputAnalysis'; frame: OutputAnalysisFrame }
   /** Audio-thread render timing, about every 0.5 s (diagnostics only). */
   | { type: 'diag'; calls: number; busyMs: number; maxMs: number; overruns: number; budgetMs: number; clock: 'performance' | 'date'; gapMaxMs: number; msgMaxMs: number; msgType: string }
   /** MessagePort fallback telemetry (only when SharedArrayBuffer is unavailable). */

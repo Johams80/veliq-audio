@@ -19,11 +19,16 @@ export interface AutoEqEntry {
 /** Parse results/INDEX.md: lines like "- [Name](./source/type/Name) by source". */
 export function parseAutoEqIndex(md: string): AutoEqEntry[] {
   const out: AutoEqEntry[] = [];
-  const re = /\[([^\]]+)\]\((?!https?:)(?:\.\/)?([^)]+)\)(?:\s+by\s+([^\n]+))?/g;
-  for (let m = re.exec(md); m; m = re.exec(md)) {
-    const path = decodeURIComponent(m[2]).replace(/\/$/, '');
-    const source = (m[3] ?? path.split('/')[0]).trim();
-    out.push({ name: m[1].trim(), source, path });
+  // Some folder names contain literal parentheses, so match the closing delimiter at the end of the entry.
+  const entry = /^[ \t]*-[ \t]+\[([^\]\r\n]+)\]\(\.\/(.+?)\)(?:[ \t]+by[ \t]+(.+?))?[ \t]*\r?$/gm;
+  for (const [, name, destination, measurement] of md.matchAll(entry)) {
+    try {
+      const path = decodeURIComponent(destination).replace(/\/$/, '');
+      const source = (measurement ?? path.split('/')[0]).trim();
+      out.push({ name: name.trim(), source, path });
+    } catch {
+      // Ignore a malformed URL escape without dropping the rest of the index.
+    }
   }
   return out;
 }

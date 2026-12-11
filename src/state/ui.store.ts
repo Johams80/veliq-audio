@@ -70,7 +70,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
     set({ subTab: { ...get().subTab, [tab]: sub } });
   },
   setScreenMode: (mode) => {
-    // Invariant: only `default` and `fullscreen` exist. Anything else is rejected.
+    // Invariant: only `default`, `fullscreen` and `mini` exist. Anything else is rejected.
     if (!isScreenMode(mode)) throw new Error(`Invalid screen mode: ${String(mode)}`);
     set({ screenMode: mode });
   },

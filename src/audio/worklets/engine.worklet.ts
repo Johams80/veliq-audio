@@ -10,6 +10,7 @@
  */
 import { EngineCore, type TelemetrySink } from '../engine/engineCore';
 import type { EngineCommand, EngineEvent } from '../engine/protocol';
+import { OutputAnalysisTap, type OutputAnalysisFrame } from '../telemetry/outputAnalysis';
 import { METER_STRIDE } from '../telemetry/meterBallistics';
 import { RingWriter, ST } from '../telemetry/ringBuffer';
 
@@ -26,6 +27,10 @@ const FALLBACK_BATCH = 8;
 class VeliqEngineProcessor extends AudioWorkletProcessor {
   private core: EngineCore | null = null;
   private trackId = 0;
+  private visible = true;
+  private analysisTap: OutputAnalysisTap | null = null;
+  private readonly postAnalysis = (frame: OutputAnalysisFrame) =>
+    this.post({ type: 'outputAnalysis', frame }, [frame.samples.buffer as ArrayBuffer]);
 
   constructor() {
     super();
@@ -57,7 +62,8 @@ class VeliqEngineProcessor extends AudioWorkletProcessor {
     switch (cmd.type) {
       case 'load':
         this.trackId = cmd.trackId;
-        core.load(cmd.channels);
+        if (cmd.crossfadeSamples && cmd.crossfadeSamples > 0) core.crossfadeTo(cmd.channels, cmd.crossfadeSamples);
+        else core.load(cmd.channels);
         this.post({ type: 'loaded', trackId: this.trackId, frames: cmd.channels[0]?.length ?? 0, sourceChannels: cmd.channels.length });
         break;
       case 'play':
@@ -81,7 +87,11 @@ class VeliqEngineProcessor extends AudioWorkletProcessor {
       case 'limiter':
         core.setLimiter(cmd.enabled, cmd.ceilingDbtp);
         break;
+      case 'outputAnalysis':
+        this.analysisTap = cmd.enabled ? new OutputAnalysisTap(sampleRate) : null;
+        break;
       case 'visible':
+        this.visible = cmd.visible;
         core.setVisualsActive(cmd.visible);
         break;
       case 'fftSize':
@@ -176,6 +186,7 @@ class VeliqEngineProcessor extends AudioWorkletProcessor {
     if (this.lastStart >= 0 && t0 - this.lastStart > this.dGapMax) this.dGapMax = t0 - this.lastStart;
     this.lastStart = t0;
     this.core.render(out, frames);
+    if (this.visible) this.analysisTap?.push(out[0], out[1] ?? out[0], this.postAnalysis);
     const dt = this.now() - t0;
     const budget = (1000 * frames) / sampleRate;
     this.dCalls++;

@@ -10,7 +10,7 @@ export interface TabsProps {
   active: string;
   onSelect(id: string): void;
   ariaLabel: string;
-  level: 'top' | 'sub';
+  level: 'top' | 'sub' | 'graph';
   idPrefix: string;
   /** Optional count shown after a label ("Tracks · 224"). */
   counts?: Partial<Record<string, number>>;

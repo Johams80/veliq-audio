@@ -23,10 +23,15 @@ interface Coeffs {
   a2: number;
 }
 
+/** Leave room for the shelf above its midpoint at low render rates. */
+export function shelfMidpoint(frequency: number, sampleRate: number): number {
+  return Math.min(frequency, 0.45 * sampleRate);
+}
+
 /** RBJ shelf with shelf slope S = 0.7 (gentle, musical). */
 export function shelfCoeffs(kind: 'low' | 'high', fc: number, gainDb: number, fs: number, slope = 0.7): Coeffs {
   const A = Math.pow(10, gainDb / 40);
-  const w0 = (2 * Math.PI * fc) / fs;
+  const w0 = (2 * Math.PI * shelfMidpoint(fc, fs)) / fs;
   const cos = Math.cos(w0);
   const sin = Math.sin(w0);
   const alpha = (sin / 2) * Math.sqrt((A + 1 / A) * (1 / slope - 1) + 2);
@@ -75,64 +80,107 @@ class Biquad {
     this.s2 = b2 * x - a2 * y;
     return y;
   }
-  reset(): void {
-    this.s1 = this.s2 = 0;
+  seed(from?: Biquad): void {
+    this.s1 = from?.s1 ?? 0;
+    this.s2 = from?.s2 ?? 0;
+  }
+}
+
+function sameTone(a: ToneSettings, b: ToneSettings): boolean {
+  return a.bassDb === b.bassDb && a.trebleDb === b.trebleDb && a.balance === b.balance;
+}
+
+class ToneBank {
+  private readonly bass = [new Biquad(), new Biquad()];
+  private readonly treble = [new Biquad(), new Biquad()];
+  settings = TONE_FLAT;
+  flat = true;
+
+  configure(settings: ToneSettings, sampleRate: number, from?: ToneBank): void {
+    const bass = shelfCoeffs('low', BASS_HZ, settings.bassDb, sampleRate);
+    const treble = shelfCoeffs('high', TREBLE_HZ, settings.trebleDb, sampleRate);
+    const sameBass = from?.settings.bassDb === settings.bassDb;
+    const sameTreble = sameBass && from?.settings.trebleDb === settings.trebleDb;
+    for (let channel = 0; channel < 2; channel++) {
+      this.bass[channel].c = bass;
+      this.bass[channel].seed(sameBass ? from?.bass[channel] : undefined);
+      this.treble[channel].c = treble;
+      this.treble[channel].seed(sameTreble ? from?.treble[channel] : undefined);
+    }
+    this.settings = settings;
+    this.flat = sameTone(settings, TONE_FLAT);
+  }
+
+  process(left: number, right: number, out: Float64Array): void {
+    const { bassDb, trebleDb, balance } = this.settings;
+    if (bassDb !== 0) {
+      left = this.bass[0].tick(left);
+      right = this.bass[1].tick(right);
+    }
+    if (trebleDb !== 0) {
+      left = this.treble[0].tick(left);
+      right = this.treble[1].tick(right);
+    }
+    out[0] = balance > 0 ? left * (1 - balance) : left;
+    out[1] = balance < 0 ? right * (1 + balance) : right;
   }
 }
 
 export class ToneControl {
-  private readonly fs: number;
-  private readonly bass = [new Biquad(), new Biquad()];
-  private readonly treble = [new Biquad(), new Biquad()];
-  private bassOn = false;
-  private trebleOn = false;
-  private gL = 1;
-  private gR = 1;
+  private current = new ToneBank();
+  private next = new ToneBank();
+  private requested = TONE_FLAT;
+  private remaining = 0;
+  private readonly duration: number;
+  private readonly scratch = new Float64Array(2);
 
-  constructor(sampleRate: number) {
-    this.fs = sampleRate;
+  constructor(private readonly sampleRate: number) {
+    this.duration = Math.max(1, Math.round(0.02 * sampleRate));
   }
 
-  set(t: ToneSettings): void {
-    const bass = Math.max(-12, Math.min(12, t.bassDb));
-    const treble = Math.max(-12, Math.min(12, t.trebleDb));
-    const bal = Math.max(-1, Math.min(1, t.balance));
-    const wasBass = this.bassOn;
-    const wasTreble = this.trebleOn;
-    this.bassOn = Math.abs(bass) > 1e-3;
-    this.trebleOn = Math.abs(treble) > 1e-3;
-    const bc = shelfCoeffs('low', BASS_HZ, bass, this.fs);
-    const tc = shelfCoeffs('high', TREBLE_HZ, treble, this.fs);
-    for (const b of this.bass) {
-      b.c = bc;
-      if (!wasBass && this.bassOn) b.reset();
-    }
-    for (const b of this.treble) {
-      b.c = tc;
-      if (!wasTreble && this.trebleOn) b.reset();
-    }
-    // Linear balance law: centre keeps both channels at unity (no level drop).
-    this.gL = bal > 0 ? 1 - bal : 1;
-    this.gR = bal < 0 ? 1 + bal : 1;
+  set(settings: ToneSettings): void {
+    const normalized = {
+      bassDb: Math.abs(settings.bassDb) > 1e-3 ? Math.max(-12, Math.min(12, settings.bassDb)) : 0,
+      trebleDb: Math.abs(settings.trebleDb) > 1e-3 ? Math.max(-12, Math.min(12, settings.trebleDb)) : 0,
+      balance: Math.max(-1, Math.min(1, settings.balance)),
+    };
+    if (sameTone(this.requested, normalized)) return;
+    this.requested = normalized;
+    if (this.remaining === 0) this.startTransition();
+  }
+
+  private startTransition(): void {
+    if (sameTone(this.current.settings, this.requested)) return;
+    this.next.configure(this.requested, this.sampleRate, this.current);
+    this.remaining = this.duration;
+  }
+
+  /** Load known settings immediately when constructing an engine. */
+  snap(): void {
+    this.current.configure(this.requested, this.sampleRate);
+    this.remaining = 0;
   }
 
   get isFlat(): boolean {
-    return !this.bassOn && !this.trebleOn && this.gL === 1 && this.gR === 1;
+    return this.remaining === 0 && this.current.flat;
   }
 
-  /** In-place stereo frame processing. */
   processFrame(frame: Float64Array): void {
-    let l = frame[0];
-    let r = frame[1];
-    if (this.bassOn) {
-      l = this.bass[0].tick(l);
-      r = this.bass[1].tick(r);
+    if (this.isFlat) return;
+    const left = frame[0];
+    const right = frame[1];
+    this.current.process(left, right, frame);
+    if (this.remaining === 0) return;
+
+    this.next.process(left, right, this.scratch);
+    const mix = (this.duration - this.remaining) / this.duration;
+    frame[0] += (this.scratch[0] - frame[0]) * mix;
+    frame[1] += (this.scratch[1] - frame[1]) * mix;
+    if (--this.remaining === 0) {
+      const previous = this.current;
+      this.current = this.next;
+      this.next = previous;
+      this.startTransition();
     }
-    if (this.trebleOn) {
-      l = this.treble[0].tick(l);
-      r = this.treble[1].tick(r);
-    }
-    frame[0] = l * this.gL;
-    frame[1] = r * this.gR;
   }
 }

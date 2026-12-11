@@ -17,6 +17,7 @@ pub struct LoudnessReport {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct QuickScan {
+    pub true_peak_dbtp: f64,
     pub integrated_lufs: f64,
     pub sample_peak_dbfs: f64,
     /// Samples at full scale in runs of >= 3 (hard clipping in the source).
@@ -154,6 +155,10 @@ fn gated_mean_power(powers: &[f64], relative_gate_lu: f64) -> f64 {
 }
 
 pub fn analyze_loudness(channels_in: &[&[f32]], fs: f64) -> LoudnessReport {
+    analyze_with_peak(channels_in, fs, None)
+}
+
+pub fn analyze_with_peak(channels_in: &[&[f32]], fs: f64, measured_peak: Option<f64>) -> LoudnessReport {
     let channels = channels_in.len();
     let length = channels_in.first().map_or(0, |c| c.len());
     let w = weighted(channels_in, fs);
@@ -192,9 +197,8 @@ pub fn analyze_loudness(channels_in: &[&[f32]], fs: f64) -> LoudnessReport {
             }
             sum_sq += v as f64 * v as f64;
         }
-        let tp = measure_true_peak(ch, 4);
-        if tp > true_peak {
-            true_peak = tp;
+        if measured_peak.is_none() {
+            true_peak = true_peak.max(measure_true_peak(ch, 4));
         }
     }
     let rms_dbfs = power_to_db(sum_sq / (length * channels).max(1) as f64);
@@ -203,7 +207,7 @@ pub fn analyze_loudness(channels_in: &[&[f32]], fs: f64) -> LoudnessReport {
         integrated_lufs,
         loudness_range_lu,
         sample_peak_dbfs,
-        true_peak_dbtp: gain_to_db(true_peak.max(sample_peak)),
+        true_peak_dbtp: measured_peak.unwrap_or_else(|| gain_to_db(true_peak.max(sample_peak))),
         rms_dbfs,
         crest_factor_db: sample_peak_dbfs - rms_dbfs,
         duration_sec: length as f64 / fs,
@@ -216,8 +220,10 @@ pub fn quick_scan(channels_in: &[&[f32]], fs: f64) -> QuickScan {
     let w = weighted(channels_in, fs);
     let gated = gated_mean_power(&block_powers(&w, fs, 0.4, 0.75), -10.0);
     let (mut peak, mut clipped, mut events) = (0.0f64, 0u64, 0u64);
+    let mut true_peak = 0.0f64;
     const FULL: f64 = 0.9999;
     for ch in channels_in {
+        true_peak = true_peak.max(measure_true_peak(ch, 4));
         let mut run = 0u64;
         for &v in ch.iter() {
             let a = (v as f64).abs();
@@ -246,6 +252,7 @@ pub fn quick_scan(channels_in: &[&[f32]], fs: f64) -> QuickScan {
             f64::NEG_INFINITY
         },
         sample_peak_dbfs: gain_to_db(peak),
+        true_peak_dbtp: gain_to_db(true_peak.max(peak)),
         clipped_samples: clipped,
         clip_events: events,
         duration_sec: length as f64 / fs,
@@ -275,4 +282,28 @@ pub fn waveform_peaks(channels: &[&[f32]], buckets: usize) -> Vec<Vec<f32>> {
             out
         })
         .collect()
+}
+
+/// Streaming form of the same K-weighting used for the offline source scan.
+pub struct KWeightingFilter {
+    filters: [Bq; 2],
+    state: [(f64, f64); 2],
+}
+
+impl KWeightingFilter {
+    pub fn new(sample_rate: f64) -> Self {
+        let (shelf, high_pass) = k_weighting(sample_rate);
+        Self { filters: [shelf, high_pass], state: [(0.0, 0.0); 2] }
+    }
+
+    #[inline]
+    pub fn tick(&mut self, mut input: f64) -> f64 {
+        for (filter, (s1, s2)) in self.filters.iter().zip(self.state.iter_mut()) {
+            let output = filter.b0 * input + *s1;
+            *s1 = filter.b1 * input - filter.a1 * output + *s2;
+            *s2 = filter.b2 * input - filter.a2 * output;
+            input = output;
+        }
+        input
+    }
 }

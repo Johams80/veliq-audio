@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { useStageLayout } from '../../platform/screenMode.web';
+import { isTauri } from '../../platform/tauri';
 
 /**
  * Locked stage. In `default` mode its size comes from the display, never from
@@ -10,7 +11,7 @@ export function Stage({ children }: { children: ReactNode }) {
   const layout = useStageLayout();
   const { stage, scale, mode, compact } = layout;
   return (
-    <div className="stage-viewport" data-screen-mode={mode}>
+    <div className={`stage-viewport${isTauri() ? ' is-native' : ''}`} data-screen-mode={mode}>
       <div
         className={`stage${compact ? ' stage--compact' : ''}`}
         data-testid="stage"

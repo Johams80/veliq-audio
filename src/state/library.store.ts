@@ -1,7 +1,9 @@
 import { create } from 'zustand';
+import { APP_CONFIG } from '../config/app.config';
 import { isSupportedFileName, sniffMetadata } from '../audio/io/decode';
 import { folderOf, naturalCompare, type IncomingFile } from '../audio/io/folderScan';
 import { loadPersisted, savePersisted } from './persist';
+import { openLibraryStorage, readLibrary, writeLibrary, type LibraryArchive } from './libraryStorage';
 
 export type QualityTier = 'hires' | 'lossless' | 'lossy' | 'unknown';
 
@@ -38,7 +40,7 @@ export interface LibraryItem {
 export interface Playlist {
   id: string;
   name: string;
-  /** Track keys (path|size). Tracks resolve when their files are opened in a session. */
+  /** Track keys (path|size). Tracks resolve against the library as it is restored or imported. */
   keys: string[];
   createdAt: number;
 }
@@ -62,8 +64,13 @@ export interface LibraryState {
   /** Playback history (ids) so Previous works sensibly with shuffle. */
   history: string[];
   scanning: number;
+  storageStatus: 'saved' | 'saving' | 'unavailable';
+  storageError: string | null;
   autoAdvance: boolean;
   setAutoAdvance(v: boolean): void;
+  /** Seconds the end of one track overlaps the start of the next (0 = off). */
+  crossfadeSec: number;
+  setCrossfadeSec(sec: number): void;
 
   addFiles(files: Iterable<IncomingFile | File>): LibraryItem[];
   remove(id: string): void;
@@ -108,12 +115,13 @@ const persisted = loadPersisted('library', {
   shuffle: false,
   repeat: 'off' as RepeatMode,
   autoAdvance: true,
+  crossfadeSec: 0,
 });
 
 export const useLibraryStore = create<LibraryState>()((set, get) => {
   const save = () => {
-    const { favorites, playlists, loudness, truePeaks, shuffle, repeat, autoAdvance } = get();
-    savePersisted('library', { favorites, playlists, loudness, truePeaks, shuffle, repeat, autoAdvance });
+    const { favorites, playlists, loudness, truePeaks, shuffle, repeat, autoAdvance, crossfadeSec } = get();
+    savePersisted('library', { favorites, playlists, loudness, truePeaks, shuffle, repeat, autoAdvance, crossfadeSec });
   };
 
   /** Reads headers in the background (4 at a time) so the table fills in progressively. */
@@ -162,9 +170,16 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
     repeat: persisted.repeat === 'all' || persisted.repeat === 'one' ? persisted.repeat : 'off',
     history: [],
     scanning: 0,
+    storageStatus: 'saved',
+    storageError: null,
     autoAdvance: persisted.autoAdvance !== false,
     setAutoAdvance: (v) => {
       set({ autoAdvance: v });
+      save();
+    },
+    crossfadeSec: Number.isFinite(persisted.crossfadeSec) ? Math.max(0, Math.min(APP_CONFIG.audio.trackCrossfadeMaxSec, persisted.crossfadeSec)) : 0,
+    setCrossfadeSec: (sec) => {
+      set({ crossfadeSec: Number.isFinite(sec) ? Math.max(0, Math.min(APP_CONFIG.audio.trackCrossfadeMaxSec, sec)) : 0 });
       save();
     },
 
@@ -179,12 +194,15 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
             skippedNames.push(path);
             return false;
           }
-          return !known.has(trackKey(path, file.size)); // re-importing a folder doesn't duplicate tracks
+          const key = trackKey(path, file.size);
+          if (known.has(key)) return false;
+          known.add(key);
+          return true;
         })
         .sort((a, b) => naturalCompare(a.path, b.path));
       const now = Date.now();
       const added: LibraryItem[] = accepted.map(({ file, path }) => ({
-        id: `trk-${++seq}`,
+        id: trackKey(path, file.size),
         file,
         name: file.name,
         path,
@@ -306,3 +324,53 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
     },
   };
 });
+
+
+let initialization: Promise<void> | undefined;
+
+export function initializeLibrary(): Promise<void> {
+  return initialization ??= restoreAndSaveLibrary();
+}
+
+async function restoreAndSaveLibrary(): Promise<void> {
+  let database: IDBDatabase | undefined;
+  const reportError = (error: unknown) => useLibraryStore.setState({
+    storageStatus: 'unavailable',
+    storageError: error instanceof Error || error instanceof DOMException ? error.message : 'Local storage is unavailable.',
+  });
+
+  try {
+    database = await openLibraryStorage();
+    let saved = await readLibrary(database);
+    useLibraryStore.setState(saved);
+
+    let pending: LibraryArchive | undefined;
+    let saving = false;
+    const flush = async (db: IDBDatabase) => {
+      saving = true;
+      useLibraryStore.setState({ storageStatus: 'saving', storageError: null });
+      while (pending) {
+        const snapshot = pending;
+        pending = undefined;
+        try {
+          await writeLibrary(db, saved, snapshot);
+          saved = snapshot;
+          useLibraryStore.setState({ storageStatus: pending ? 'saving' : 'saved', storageError: null });
+        } catch (error) {
+          reportError(error);
+        }
+      }
+      saving = false;
+    };
+
+    const db = database;
+    useLibraryStore.subscribe((state, previous) => {
+      if (state.items === previous.items && state.queue === previous.queue && state.currentId === previous.currentId) return;
+      pending = { items: state.items, queue: state.queue, currentId: state.currentId };
+      if (!saving) void flush(db);
+    });
+  } catch (error) {
+    database?.close();
+    reportError(error);
+  }
+}

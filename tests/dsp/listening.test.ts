@@ -118,6 +118,22 @@ describe('AutoEq', () => {
     expect(idx[1].path).toBe('crinacle/711 in-ear/Apple AirPods Pro (2nd generation)');
   });
 
+  it('preserves parentheses in DT 770 Pro profile URLs from the live index format', () => {
+    const model = 'Beyerdynamic DT 770 Pro (80 Ohm)';
+    const catalog = [
+      ['crinacle/GRAS%2043AG-7%20over-ear', 'crinacle on GRAS 43AG-7'],
+      ['Kuulokenurkka/over-ear', 'Kuulokenurkka'],
+      ['Auriculares%20Argentina/over-ear', 'Auriculares Argentina'],
+    ];
+    const folder = 'Beyerdynamic%20DT%20770%20Pro%20(80%20Ohm)';
+    const md = catalog.map(([directory, source]) => `- [${model}](./${directory}/${folder}) by ${source}`).join('\r\n');
+    const entries = parseAutoEqIndex(md);
+    expect(entries.map((e) => e.source)).toEqual(catalog.map(([, source]) => source));
+    expect(entries.map(parametricUrl)).toEqual(catalog.map(([directory]) =>
+      `https://raw.githubusercontent.com/jaakkopasanen/AutoEq/master/results/${directory}/${folder}/${folder}%20ParametricEQ.txt`,
+    ));
+  });
+
   it('reads a ParametricEQ.txt', () => {
     const txt = ['Preamp: -6.4 dB', 'Filter 1: ON LSC Fc 105 Hz Gain 6.1 dB Q 0.70', 'Filter 2: ON PK Fc 2450 Hz Gain -3.2 dB Q 1.85', 'Filter 3: OFF HSC Fc 10000 Hz Gain -2.0 dB Q 0.70', 'Filter 4: ON HP Fc 20 Hz'].join('\r\n');
     const r = parseParametricEq(txt);

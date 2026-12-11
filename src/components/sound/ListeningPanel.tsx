@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AUTOEQ_RAW, parametricUrl, parseAutoEqIndex, parseParametricEq, type AutoEqEntry } from '../../audio/dsp/autoEq';
 import { CROSSFEED_LEVELS } from '../../audio/dsp/crossfeed';
 import { loadPersisted, savePersisted } from '../../state/persist';
@@ -12,7 +12,8 @@ const REF_OPTIONS = [
   { value: 80, label: '80 phon', hint: 'Typical: 0 dB on the knob is a loud, full listening level' },
   { value: 85, label: '85 phon', hint: 'Your full-volume level is very loud (studio reference)' },
 ];
-const INDEX_KEY = 'autoeq.index.v1';
+const INDEX_KEY = 'autoeq.index.v2';
+const LEGACY_INDEX_KEY = 'autoeq.index.v1';
 const WEEK = 7 * 24 * 3600 * 1000;
 
 export function ListeningPanel() {
@@ -40,7 +41,7 @@ function HeadphoneCorrection() {
   const [busy, setBusy] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  const loadIndex = async () => {
+  const loadIndex = useCallback(async () => {
     setBusy(true);
     setStatus('Downloading the AutoEq headphone list…');
     try {
@@ -56,7 +57,16 @@ function HeadphoneCorrection() {
     } finally {
       setBusy(false);
     }
-  };
+  }, []);
+
+  const refreshLegacyIndex = useRef(false);
+  useEffect(() => {
+    // A cached v1 entry may already have a truncated path. Fetch the source list again.
+    if (!index && !refreshLegacyIndex.current && loadPersisted(LEGACY_INDEX_KEY, null)) {
+      refreshLegacyIndex.current = true;
+      void loadIndex();
+    }
+  }, [index, loadIndex]);
 
   const pick = async (e: AutoEqEntry) => {
     setBusy(true);

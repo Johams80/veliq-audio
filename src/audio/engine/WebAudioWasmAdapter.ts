@@ -1,3 +1,4 @@
+import type { OutputAnalysisFrame } from '../telemetry/outputAnalysis';
 import type { EqBand } from '../dsp/parametricEq';
 import type { CrossfeedLevel } from '../dsp/crossfeed';
 import { APP_CONFIG } from '../../config/app.config';
@@ -11,6 +12,7 @@ import type {
   AudioEngineAdapter,
   EngineEvents,
   LoadedTrackInfo,
+  LoadOptions,
   SignalPath,
   TelemetrySource,
 } from './AudioEngineAdapter';
@@ -90,6 +92,8 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     rawGainDb: 0,
   };
   // Fallback (MessagePort) telemetry buffers.
+  private outputAnalysis = false;
+  private analysisFrames: OutputAnalysisFrame[] = [];
   private fallbackMeters: Float32Array[] = [];
   private fallbackPosition = 0;
   private fallbackPlaying = false;
@@ -217,6 +221,9 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
           this.emit('ended');
         } else if (ev.type === 'diag') {
           diagnostics.onWorklet(ev);
+        } else if (ev.type === 'outputAnalysis' && this.outputAnalysis && this.graph === graph) {
+          this.analysisFrames.push(ev.frame);
+          if (this.analysisFrames.length > 16) this.analysisFrames.shift();
         } else if (ev.type === 'telemetry') {
           for (let i = 0; i < ev.frames; i++) this.fallbackMeters.push(ev.meters.subarray(i * METER_STRIDE, (i + 1) * METER_STRIDE));
           if (this.fallbackMeters.length > 512) this.fallbackMeters.splice(0, this.fallbackMeters.length - 512);
@@ -258,6 +265,8 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
       }
       this.syncVisibility();
     }
+    this.analysisFrames = [];
+    if (this.outputAnalysis) this.send({ type: 'outputAnalysis', enabled: true });
     this.send({ type: 'volume', db: this.params.volumeDb });
     this.send({ type: 'ab', mode: this.params.ab });
     this.send({ type: 'tone', ...this.params.tone });
@@ -269,15 +278,24 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     return graph;
   }
 
-  async load(file: File): Promise<LoadedTrackInfo> {
+  async load(file: File, opts: LoadOptions = {}): Promise<LoadedTrackInfo> {
     const meta = await sniffMetadata(file);
-    const graph = await this.ensureGraph(meta.sampleRate ?? null);
+    const crossfade = (opts.crossfadeSec ?? 0) > 0 && this.graph !== null;
+    // A crossfade keeps the current graph (rebuilding it would stop the playing track).
+    const graph = crossfade && this.graph ? this.graph : await this.ensureGraph(meta.sampleRate ?? null);
     const decoded = await decodeFile(file, graph.ctx, meta);
     this.sourceRate = meta.sampleRate ?? decoded.decodedRate;
     const frames = decoded.channels[0]?.length ?? 0;
     // Engine gets its own copies; analysis gets the originals.
     const engineCopies = decoded.channels.map((c) => this.toEngineBuffer(c));
-    this.sendAudio({ type: 'load', channels: engineCopies, trackId: decoded.id }, engineCopies);
+    const sendToEngine = () =>
+      this.sendAudio(
+        { type: 'load', channels: engineCopies, trackId: decoded.id, ...(crossfade ? { crossfadeSamples: Math.round((opts.crossfadeSec ?? 0) * graph.ctx.sampleRate) } : {}) },
+        engineCopies,
+      );
+    // Plain load: hand the track over now (the old one fades out while the scan runs).
+    // Crossfade: the old track keeps playing until the scan is done, then both overlap.
+    if (!crossfade) sendToEngine();
     this.fallbackPosition = 0;
     if (this.track?.artworkUrl) URL.revokeObjectURL(this.track.artworkUrl);
     const { picture, ...metadata } = decoded.metadata;
@@ -302,6 +320,7 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
       this.emit('error', `Analysis failed: ${String(e)}`);
       return null;
     });
+    if (crossfade) sendToEngine();
     this.track = { ...this.track, scan };
     return this.track;
   }
@@ -319,7 +338,7 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
       let settled = false;
       const timer = setTimeout(() => {
         settled = true;
-        resolve(null); // very long file: start playing untouched; staging applies when the scan lands
+        resolve(null); // very long file: play at unity and keep late measurements for the next start
       }, QUICK_SCAN_TIMEOUT_MS);
       const onMsg = (e: MessageEvent<AnalysisResponse>) => {
         const msg = e.data;
@@ -418,6 +437,13 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     return this.graph?.analyser ?? null;
   }
 
+  setOutputAnalysis(enabled: boolean): void {
+    if (this.outputAnalysis === enabled) return;
+    this.outputAnalysis = enabled;
+    this.analysisFrames = [];
+    this.send({ type: 'outputAnalysis', enabled });
+  }
+
   telemetry(): TelemetrySource {
     return {
       drainMeters: (cb) => {
@@ -430,6 +456,11 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
         return frames.length;
       },
       drainSpectrum: (cb) => this.graph?.spectrumReader?.drain(cb, 32) ?? 0,
+      drainOutputAnalysis: (cb) => {
+        const frames = this.analysisFrames;
+        this.analysisFrames = [];
+        frames.forEach(cb);
+      },
       positionSamples: () => {
         const g = this.graph;
         if (!g) return 0;

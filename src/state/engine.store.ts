@@ -84,11 +84,12 @@ export interface EngineState {
     expectedPeakDbtp: number | null;
     /** The song was too dynamic to reach the target without limiting; it plays below target, untouched. */
     headroomLimited: boolean;
-    /** dB the limiter takes off the peaks to reach the target (0 = no limiting). */
+    /** Estimated reduction from known source peak and configured gain. */
     limitingDb: number;
   };
 
-  loadItem(item: LibraryItem): Promise<void>;
+  /** With `crossfadeSec`, the new track starts at once, overlapping the playing one. */
+  loadItem(item: LibraryItem, opts?: { crossfadeSec?: number }): Promise<void>;
   togglePlay(): Promise<void>;
   pause(): void;
   seek(sec: number): void;
@@ -96,6 +97,7 @@ export interface EngineState {
   toggleLoop(): void;
   clearLoop(): void;
   setAb(mode: AbMode): void;
+  enableSourceDirect(): Promise<void>;
   setVolumeDb(db: number): void;
   setLimiterEnabled(enabled: boolean): void;
   setCeilingDbtp(db: number): void;
@@ -218,6 +220,12 @@ const EMPTY_STAGING: EngineState['staging'] = {
   headroomLimited: false,
   limitingDb: 0,
 };
+
+/** Recent track load times (decode + scan), so a crossfade can start loading early enough. */
+let loadLeadSec = 1.5;
+function noteLoadTime(ms: number): void {
+  loadLeadSec = Math.min(8, Math.max(0.5, loadLeadSec * 0.6 + (ms / 1000) * 0.4));
+}
 
 function currentSeconds(): number {
   const t = getEngine().telemetry();
@@ -397,13 +405,18 @@ export const useEngineStore = create<EngineState>()((set, get) => {
     normalize: { ...sound.normalize, mode: sound.normalize.mode === 'target' ? 'target' : 'maxClean', gainDb: 0 },
     staging: { ...EMPTY_STAGING, levelMatch: sound.levelMatch },
 
-    loadItem: async (item) => {
-      diagnostics.log('track', `open “${item.name}”`);
+    loadItem: async (item, opts) => {
+      const crossfadeSec = opts?.crossfadeSec ?? 0;
+      diagnostics.log('track', `open “${item.name}”${crossfadeSec > 0 ? ` (crossfade ${crossfadeSec} s)` : ''}`);
       const engine = getEngine();
       const prev = { analysis: get().analysis, loop: get().loop };
-      set({ status: 'loading', error: null, analysis: null, loop: { a: null, b: null, enabled: false } });
+      // During a crossfade the current track keeps playing while the next one loads.
+      if (crossfadeSec > 0) set({ error: null });
+      else set({ status: 'loading', error: null, analysis: null, loop: { a: null, b: null, enabled: false } });
       try {
-        const track = await engine.load(item.file);
+        const started = Date.now();
+        const track = await engine.load(item.file, crossfadeSec > 0 ? { crossfadeSec } : undefined);
+        noteLoadTime(Date.now() - started);
         useLibraryStore.getState().setCurrent(item.id);
         const { tone } = get();
         engine.setTone(tone.bassDb, tone.trebleDb, tone.balance);
@@ -413,12 +426,12 @@ export const useEngineStore = create<EngineState>()((set, get) => {
         const scan = track.scan;
         set({
           track,
-          status: 'ready',
+          status: crossfadeSec > 0 ? 'playing' : 'ready',
+          ...(crossfadeSec > 0 ? { analysis: null, loop: { a: null, b: null, enabled: false } } : {}),
           signalPath: engine.signalPath(),
           staging: {
             ...get().staging,
-            // A true peak measured on an earlier play gives the exact headroom from the first sample.
-            truePeakDbtp: useLibraryStore.getState().truePeaks[item.key] ?? null,
+            truePeakDbtp: scan?.truePeakDbtp ?? null,
             sourceLufs: scan ? scan.integratedLufs : null,
             samplePeakDbfs: scan ? scan.samplePeakDbfs : null,
             clippedSamples: scan?.clippedSamples ?? 0,
@@ -428,7 +441,8 @@ export const useEngineStore = create<EngineState>()((set, get) => {
         get().applyNormalize(); // staging from the pre-scan is in place before play
       } catch (err) {
         // The previous track is still loaded: keep its analysis and loop.
-        set({ status: get().track ? 'ready' : 'empty', error: err instanceof Error ? err.message : String(err), ...(get().track ? prev : {}) });
+        const keepPlaying = crossfadeSec > 0 && engine.telemetry().isPlaying();
+        set({ status: keepPlaying ? 'playing' : get().track ? 'ready' : 'empty', error: err instanceof Error ? err.message : String(err), ...(get().track ? prev : {}) });
       }
     },
     togglePlay: async () => {
@@ -438,6 +452,7 @@ export const useEngineStore = create<EngineState>()((set, get) => {
         engine.pause();
         set({ status: 'paused' });
       } else if (status === 'ready' || status === 'paused') {
+        get().applyNormalize();
         await engine.play();
         set({ status: 'playing', signalPath: engine.signalPath() });
       }
@@ -468,6 +483,12 @@ export const useEngineStore = create<EngineState>()((set, get) => {
     clearLoop: () => {
       set({ loop: { a: null, b: null, enabled: false } });
       pushLoop();
+    },
+    enableSourceDirect: async () => {
+      get().setLoudness({ enabled: false });
+      get().setStaging({ levelMatch: false });
+      get().setAb('raw');
+      if (get().native?.upsample) await get().setUpsample(false);
     },
     setAb: (mode) => {
       getEngine().setAb(mode);
@@ -618,9 +639,13 @@ export const useEngineStore = create<EngineState>()((set, get) => {
     },
     saveUserPreset: (name) => {
       const eq = get().eq;
-      const id = `user:${Date.now().toString(36)}`;
-      const preset: UserPreset = { id, name: name.trim().slice(0, 40) || 'My preset', bands: eq.bands.map(({ id: _id, ...b }) => b), preampDb: eq.preampDb, autoPreamp: eq.autoPreamp };
-      set({ userPresets: [...get().userPresets, preset], eq: { ...eq, preset: id, presetName: preset.name } });
+      const clean = name.trim().slice(0, 40) || 'My preset';
+      // Saving under an existing name updates that preset in place.
+      const existing = get().userPresets.find((p) => p.name.toLowerCase() === clean.toLowerCase());
+      const id = existing?.id ?? `user:${Date.now().toString(36)}`;
+      const preset: UserPreset = { id, name: clean, bands: eq.bands.map(({ id: _id, ...b }) => b), preampDb: eq.preampDb, autoPreamp: eq.autoPreamp };
+      const userPresets = existing ? get().userPresets.map((p) => (p.id === id ? preset : p)) : [...get().userPresets, preset];
+      set({ userPresets, eq: { ...eq, preset: id, presetName: preset.name } });
       rememberProfile();
       persistSound();
       persistListening();
@@ -673,12 +698,11 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       persistSound();
     },
     applyNormalize: () => {
-      const { normalize, staging, tone, ceilingDbtp, limiterEnabled } = get();
+      const { normalize, staging, tone, ceilingDbtp, limiterEnabled, native } = get();
       const r = computeGainStaging({
         mode: normalize.mode,
         sourceLufs: staging.sourceLufs,
-        truePeakDbtp: staging.truePeakDbtp,
-        samplePeakDbfs: staging.samplePeakDbfs,
+        truePeakDbtp: native && (native.converted || native.upsampled) ? native.playbackPeakDbtp : staging.truePeakDbtp,
         normalize: normalize.enabled,
         targetLufs: normalize.targetLufs,
         // With the limiter off, full scale is the hard ceiling.
@@ -722,12 +746,57 @@ export const useEngineStore = create<EngineState>()((set, get) => {
 /** When the knob was last moved in VELIQ (to tell our own hardware-volume echoes from volume keys). */
 let lastLocalVolumeAt = 0;
 let wired = false;
+let restoredLastTrack = false;
+
+/** Reopen (paused, at the start) the track that was loaded when the app last closed, so the queue comes back with it. */
+export function restoreLastTrack(): void {
+  if (restoredLastTrack) return;
+  restoredLastTrack = true;
+  const lib = useLibraryStore.getState();
+  const item = lib.items.find((i) => i.id === lib.currentId);
+  if (item && !useEngineStore.getState().track) void useEngineStore.getState().loadItem(item);
+}
+
+let crossfadeInFlight = false;
+let crossfadeTimer: ReturnType<typeof setInterval> | null = null;
+/** Track id the crossfade was already started from, so it fires once per track. */
+let crossfadedFrom: number | null = null;
+
+/**
+ * Track crossfade: when the playing track has the crossfade length left (plus the time the next one
+ * takes to load), start the next track overlapping it. Skipped when it can't overlap cleanly: repeat-one,
+ * auto-advance off, a loop, or (native) a different sample rate, which needs the output reopened.
+ */
+function startCrossfadeWatcher(): void {
+  if (crossfadeTimer) return;
+  crossfadeTimer = setInterval(() => {
+    const st = useEngineStore.getState();
+    const lib = useLibraryStore.getState();
+    const track = st.track;
+    if (crossfadeInFlight || !track || st.status !== 'playing' || lib.crossfadeSec <= 0) return;
+    if (crossfadedFrom === track.id || !lib.autoAdvance || lib.repeat === 'one' || st.loop.enabled) return;
+    const fade = Math.min(lib.crossfadeSec, track.durationSec / 3);
+    const remaining = track.durationSec - currentSeconds();
+    if (fade < 0.5 || remaining > fade + loadLeadSec || remaining <= 0.3) return;
+    crossfadedFrom = track.id;
+    const next = lib.next({ auto: true });
+    if (!next || next.id === lib.currentId) return;
+    // Native output switches the device rate per track (bit-perfect); different rates can't overlap.
+    if (getEngine().kind === 'tauri-native' && next.summary?.sampleRate !== track.metadata.sampleRate) return;
+    crossfadeInFlight = true;
+    void st.loadItem(next, { crossfadeSec: fade }).finally(() => {
+      crossfadeInFlight = false;
+    });
+  }, 200);
+}
+
 export function wireEngineEvents(): void {
   if (wired) return;
   wired = true;
   // Native app: keep device/rate/exclusive facts, capabilities and the signal path current.
   onNativeOutput(() => {
     const info = nativeOutput();
+    const prev = useEngineStore.getState().native;
     // The device list shows what the engine is really set to: "System default" or a fixed device.
     useEngineStore.setState({
       native: info,
@@ -740,6 +809,10 @@ export function wireEngineEvents(): void {
     // One volume: with a hardware volume control the knob follows the device (volume keys,
     // Control Center), ignoring the echo of VELIQ's own changes.
     if (info?.deviceName) deviceSwitch(info.deviceName);
+    const st = useEngineStore.getState();
+    if (st.track && st.status !== 'loading' && (prev?.streamRate !== info?.streamRate || prev?.playbackPeakDbtp !== info?.playbackPeakDbtp)) {
+      st.applyNormalize();
+    }
     const hv = info?.hwVolume;
     if (hv && Date.now() - lastLocalVolumeAt > 600) {
       // The device runs at knob + loudness compensation; show the knob.
@@ -748,8 +821,11 @@ export function wireEngineEvents(): void {
     }
     useEngineStore.getState().refreshCapabilities();
   });
+  startCrossfadeWatcher();
   getEngine().on({
     ended: () => {
+      // The crossfade already loading the next track starts it (as a plain start, now that nothing sounds).
+      if (crossfadeInFlight) return;
       const lib = useLibraryStore.getState();
       const next = lib.autoAdvance || lib.repeat === 'one' ? lib.next({ auto: true }) : null;
       if (next) void useEngineStore.getState().playItem(next);
@@ -762,11 +838,9 @@ export function wireEngineEvents(): void {
       const lib = useLibraryStore.getState();
       const cur = lib.items.find((i) => i.id === lib.currentId);
       if (cur) lib.setLoudness(cur.key, analysis.loudness.integratedLufs);
-      // Remember the true peak for next time. The gain is NOT changed mid-song (that would be an
-      // audible level step); this play keeps the gain set before it started.
+      // Keep the measurements for the library and leave active playback gain stable.
       if (cur) lib.setTruePeak(cur.key, analysis.loudness.truePeakDbtp);
-      if (st.staging.sourceLufs === null) {
-        // No pre-scan made it in time: the analysis is the first measurement, so apply it now.
+      if (st.staging.truePeakDbtp === null) {
         useEngineStore.setState({
           staging: {
             ...st.staging,
@@ -775,7 +849,7 @@ export function wireEngineEvents(): void {
             truePeakDbtp: analysis.loudness.truePeakDbtp,
           },
         });
-        useEngineStore.getState().applyNormalize();
+        if (st.status !== 'playing') useEngineStore.getState().applyNormalize();
       }
     },
     scan: ({ trackId, scan }) => {
@@ -784,13 +858,14 @@ export function wireEngineEvents(): void {
       useEngineStore.setState({
         staging: {
           ...st.staging,
+          truePeakDbtp: scan.truePeakDbtp,
           sourceLufs: scan.integratedLufs,
           samplePeakDbfs: scan.samplePeakDbfs,
           clippedSamples: scan.clippedSamples,
           clipEvents: scan.clipEvents,
         },
       });
-      useEngineStore.getState().applyNormalize();
+      if (st.status !== 'playing') useEngineStore.getState().applyNormalize();
     },
     error: (message) => useEngineStore.setState({ error: message }),
     latency: () => useEngineStore.setState({ signalPath: getEngine().signalPath() }),

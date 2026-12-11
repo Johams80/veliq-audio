@@ -74,9 +74,12 @@ pub fn decode(bytes: Vec<u8>, extension: Option<&str>) -> Result<Decoded, String
         };
         let spec = *audio.spec();
         let nch = spec.channels.count().max(1);
+        if nch > 2 {
+            return Err(format!("This file has {nch} channels. VELIQ requires a mono or stereo file."));
+        }
         if channels.is_empty() {
             source_channels = nch;
-            channels = (0..nch.min(2))
+            channels = (0..nch)
                 .map(|_| Vec::with_capacity(reserve))
                 .collect();
         }
@@ -103,4 +106,50 @@ pub fn decode(bytes: Vec<u8>, extension: Option<&str>) -> Result<Decoded, String
         bit_depth: params.bits_per_sample,
         codec,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode;
+
+    #[test]
+    fn decodes_aiff_pcm() {
+        let mut aiff = Vec::new();
+        aiff.extend(b"FORM");
+        aiff.extend(50u32.to_be_bytes());
+        aiff.extend(b"AIFFCOMM");
+        aiff.extend(18u32.to_be_bytes());
+        aiff.extend(2u16.to_be_bytes());
+        aiff.extend(1u32.to_be_bytes());
+        aiff.extend(16u16.to_be_bytes());
+        aiff.extend(0x400eu16.to_be_bytes());
+        aiff.extend(0xac44_0000_0000_0000u64.to_be_bytes());
+        aiff.extend(b"SSND");
+        aiff.extend(12u32.to_be_bytes());
+        aiff.extend(0u64.to_be_bytes());
+        aiff.extend([0x40, 0, 0xc0, 0]);
+        let track = decode(aiff, Some("aiff")).expect("AIFF decode");
+        assert_eq!(track.sample_rate, 44_100);
+        assert_eq!(track.channels, vec![vec![0.5], vec![-0.5]]);
+    }
+
+    #[test]
+    fn rejects_multichannel_pcm_instead_of_discarding_channels() {
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend(42u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes()); // PCM
+        wav.extend(3u16.to_le_bytes());
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend(288_000u32.to_le_bytes());
+        wav.extend(6u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(6u32.to_le_bytes());
+        wav.extend([0, 0, 0, 0, 0xff, 0x7f]);
+        let error = decode(wav, Some("wav")).err().expect("multichannel decode");
+        assert!(error.contains("requires a mono or stereo file"), "{error}");
+    }
 }

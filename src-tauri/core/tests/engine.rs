@@ -248,3 +248,60 @@ fn spectrum_columns_flow_when_visuals_are_on_and_stop_when_off() {
     assert_eq!(rec.columns, on);
 }
 
+
+#[test]
+fn track_crossfade_is_equal_power_and_keeps_the_outgoing_gain() {
+    let n = SR as usize;
+    let fade = 4410; // 100 ms
+    let mut c = cfg();
+    c.limiter_enabled = false;
+    let mut e = Engine::new(c);
+    e.load(track(vec![0.5; n], vec![0.5; n]));
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    render(&mut e, &mut rec, 20, |_, _| {});
+    e.crossfade_to(track(vec![0.5; n], vec![0.5; n]), fade);
+    assert!(e.crossfading());
+    let (l, _) = render(&mut e, &mut rec, fade / B + 4, |_, _| {});
+    for i in (0..fade).step_by(97) {
+        let t = (i as f64 + 0.5) / fade as f64;
+        let want = 0.5 * ((t * std::f64::consts::FRAC_PI_2).sin() + (t * std::f64::consts::FRAC_PI_2).cos());
+        assert!((l[i] as f64 - want).abs() < 1e-5, "sample {i}: {} vs {want}", l[i]);
+    }
+    assert!((l[fade + 10] - 0.5).abs() < 1e-6);
+    assert!(!e.crossfading());
+    assert_eq!(rec.ended, 0);
+
+    // The outgoing track stays at its own normalize gain after the new track's gain arrives.
+    let mut c = cfg();
+    c.limiter_enabled = false;
+    let mut e = Engine::new(c);
+    e.load(track(vec![0.5; n], vec![0.5; n]));
+    e.set_gain_db(-6.0);
+    e.snap();
+    e.play();
+    render(&mut e, &mut rec, 20, |_, _| {});
+    e.crossfade_to(track(vec![0.0; n], vec![0.0; n]), fade);
+    e.set_gain_db(0.0);
+    e.snap();
+    let (l, _) = render(&mut e, &mut rec, 8, |_, _| {});
+    let i = 500;
+    let t = (i as f64 + 0.5) / fade as f64;
+    let want = 0.5 * 10f64.powf(-6.0 / 20.0) * (t * std::f64::consts::FRAC_PI_2).cos();
+    assert!((l[i] as f64 - want).abs() < 1e-5, "{} vs {want}", l[i]);
+}
+
+#[test]
+fn crossfade_when_paused_is_a_plain_start() {
+    let n = SR as usize;
+    let mut c = cfg();
+    c.limiter_enabled = false;
+    let mut e = Engine::new(c);
+    e.load(track(vec![0.5; n], vec![0.5; n]));
+    e.crossfade_to(track(vec![0.25; n], vec![0.25; n]), 4410);
+    assert!(!e.crossfading());
+    let mut rec = Rec::default();
+    let (l, _) = render(&mut e, &mut rec, 20, |_, _| {});
+    assert!((l[20 * B - 1] - 0.25).abs() < 1e-6);
+}

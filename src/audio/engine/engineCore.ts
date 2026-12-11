@@ -7,6 +7,7 @@ import { TruePeakLimiter } from '../dsp/truePeakLimiter';
 import { dbToGain } from '../dsp/units';
 import { METER_STRIDE, MF } from '../telemetry/meterBallistics';
 import { buildLatency } from './latency';
+import { STAGING_LIMITS } from './gainStaging';
 import type { AbMode, EngineCoreConfig, LatencyBreakdown } from './protocol';
 
 export interface TelemetrySink {
@@ -40,6 +41,12 @@ export const OUTPUT_CHANNELS = 2;
  *     │    → True-Peak Limiter (safety net; normalize never pushes into it)
  *     └─ raw path: volume → level-match gain → DelayLine(limiter latency)
  *   → linear A/B crossfade → output + meters + spectrum analysis
+ *
+ * Track crossfade (optional, off by default): `crossfadeTo` keeps the outgoing
+ * track sounding from where it was while the new one starts, mixed at the source
+ * with equal-power gains (cos/sin) so loudness stays even. The outgoing track
+ * keeps its own normalize gain (scaled against the stage gain, which now follows
+ * the new track). Without a crossfade nothing here runs and the path is unchanged.
  *
  * With tone flat, normalize at 0 dB, volume at 0 dB and nothing over the
  * ceiling, the processed path passes every sample through unchanged.
@@ -97,6 +104,13 @@ export class EngineCore {
   private xfDir = 0;
   private xfPos = 0;
   private readonly xfLen: number;
+  /** Track crossfade: the outgoing track, its read position, its normalize gain, and fade progress. */
+  private fadeSource: Float32Array[] = [];
+  private fadeLength = 0;
+  private fadePos = 0;
+  private fadeGain = 1;
+  private fadeIndex = 0;
+  private fadeSamples = 0;
 
   constructor(cfg: EngineCoreConfig, private readonly sink: TelemetrySink) {
     this.sampleRate = cfg.sampleRate;
@@ -138,7 +152,45 @@ export class EngineCore {
     this.swapSource(channels);
   }
 
+  /**
+   * Start `channels` now, crossfading out of the playing track over `samples` (capped by what is
+   * left of it). When nothing is sounding (paused, mid-ramp, looping), this is a plain load + play.
+   */
+  crossfadeTo(channels: Float32Array[], samples: number): void {
+    const n = Math.min(Math.round(samples), this.length - this.pos);
+    const sounding = this.playing && this.pending.kind === 'none' && this.declick === this.declickSamples && !this.loopOn;
+    if (!sounding || n < this.declickSamples * 4 || !channels[0]?.length) {
+      this.load(channels);
+      this.play();
+      return;
+    }
+    this.fadeSource = this.source;
+    this.fadeLength = this.length;
+    this.fadePos = this.pos;
+    this.fadeGain = this.gain;
+    this.fadeIndex = 0;
+    this.fadeSamples = n;
+    this.source = channels;
+    this.length = channels[0].length;
+    this.pos = 0;
+    this.loopOn = false;
+  }
+
+  /** True while two tracks are sounding together. */
+  get crossfading(): boolean {
+    return this.fadeSamples > 0;
+  }
+
+  private endCrossfade(): void {
+    this.fadeSource = [];
+    this.fadeLength = 0;
+    this.fadePos = 0;
+    this.fadeIndex = 0;
+    this.fadeSamples = 0;
+  }
+
   private swapSource(channels: Float32Array[]): void {
+    this.endCrossfade();
     this.source = channels;
     this.length = channels[0]?.length ?? 0;
     this.pos = 0;
@@ -257,12 +309,12 @@ export class EngineCore {
 
   /** Processed-path gain in dB (loudness normalization); smoothed like volume. */
   setGainDb(db: number): void {
-    this.gainTarget = dbToGain(Math.max(-24, Math.min(12, db)));
+    this.gainTarget = dbToGain(Math.max(STAGING_LIMITS.maxCutDb, Math.min(STAGING_LIMITS.maxBoostDb, db)));
   }
 
   /** Raw-path gain for level-matched A/B. */
   setRawGainDb(db: number): void {
-    this.rawGainTarget = dbToGain(Math.max(-30, Math.min(12, db)));
+    this.rawGainTarget = dbToGain(Math.max(-30, Math.min(STAGING_LIMITS.maxBoostDb, db)));
   }
 
   /** Visualizer analysis only — never changes what you hear. */
@@ -276,6 +328,7 @@ export class EngineCore {
 
   /** Test hook: jump volume smoothing to target. */
   snapVolume(): void {
+    this.tone.snap();
     this.volume = this.volumeTarget;
     this.gain = this.gainTarget;
     this.rawGain = this.rawGainTarget;
@@ -317,11 +370,27 @@ export class EngineCore {
         if (this.declick < this.declickTarget) this.declick++;
         else if (this.declick > this.declickTarget) this.declick--;
 
+        const g = this.declick / this.declickSamples;
         if (this.pos < this.length) {
-          const g = this.declick / this.declickSamples;
           l = src0[this.pos] * g;
           r = src1[this.pos] * g;
           this.pos++;
+        }
+        if (this.fadeSamples > 0) {
+          // Equal-power track crossfade; the outgoing track keeps its own normalize gain.
+          const t = (this.fadeIndex + 0.5) / this.fadeSamples;
+          const gIn = Math.sin(t * Math.PI * 0.5);
+          l *= gIn;
+          r *= gIn;
+          if (this.fadePos < this.fadeLength) {
+            const o0 = this.fadeSource[0];
+            const o1 = this.fadeSource[1] ?? o0;
+            const gOut = Math.cos(t * Math.PI * 0.5) * g * (this.fadeGain / Math.max(1e-6, this.gain));
+            l += o0[this.fadePos] * gOut;
+            r += o1[this.fadePos] * gOut;
+            this.fadePos++;
+          }
+          if (++this.fadeIndex >= this.fadeSamples) this.endCrossfade();
         }
 
         if (this.declick === 0 && this.declickTarget === 0) {
@@ -359,7 +428,7 @@ export class EngineCore {
       // --- processed path: (volume, applied above) → tone/balance → normalize gain → True-Peak Limiter (last)
       frame[0] = l;
       frame[1] = r;
-      if (!this.tone.isFlat) this.tone.processFrame(frame);
+      this.tone.processFrame(frame);
       if (!this.eq.isBypassed) this.eq.processFrame(frame);
       if (!this.crossfeed.isBypassed) this.crossfeed.processFrame(frame);
       this.gain += (this.gainTarget - this.gain) * this.volumeCoef;
@@ -434,6 +503,7 @@ export class EngineCore {
     if (p.kind === 'pause') {
       this.playing = false;
     } else if (p.kind === 'jump') {
+      this.endCrossfade(); // a seek lands in the new track only
       this.pos = p.to;
       this.declickTarget = this.declickSamples;
     } else if (p.kind === 'end') {

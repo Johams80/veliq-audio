@@ -5,8 +5,10 @@ import { useUiStore } from './ui.store';
 /** Effective 0 VU reference (dBFS) and whether it is following playback automatically. */
 export function useVuReference(): { dbfs: number; auto: boolean } {
   const setting = useUiStore((s) => s.vuReference);
-  const normalize = useEngineStore((s) => s.normalize.enabled);
-  const targetLufs = useEngineStore((s) => s.normalize.targetLufs);
-  const sourceLufs = useEngineStore((s) => s.staging.sourceLufs);
-  return { dbfs: resolveVuReferenceDbfs(setting, { normalize, targetLufs, sourceLufs }), auto: setting === 'auto' };
+  const playbackLufs = useEngineStore((s) => {
+    if (s.ab === 'processed') return s.staging.expectedLufs;
+    const source = s.staging.sourceLufs;
+    return source === null ? null : source + s.staging.rawGainDb;
+  });
+  return { dbfs: resolveVuReferenceDbfs(setting, playbackLufs), auto: setting === 'auto' };
 }

@@ -26,8 +26,9 @@ const scope = self as unknown as WorkerScope;
 
 scope.onmessage = (e) => {
   const { id, channels, sampleRate, buckets } = e.data;
-  scope.postMessage({ id, kind: 'quick', scan: quickScan(channels, sampleRate) });
-  const loudness = analyzeLoudness(channels, sampleRate);
+  const scan = quickScan(channels, sampleRate);
+  scope.postMessage({ id, kind: 'quick', scan });
+  const loudness = analyzeLoudness(channels, sampleRate, scan.truePeakDbtp);
   const peaks = computeWaveformPeaks(channels, buckets);
   scope.postMessage({ id, kind: 'full', loudness, peaks }, peaks.channels.map((c) => c.buffer as ArrayBuffer));
 };

@@ -84,6 +84,9 @@ mod other {
     pub fn set_nominal_rate(_name: &str, _rate: f64) -> Option<f64> {
         None
     }
+    pub fn actual_buffer_frames(_name: &str) -> Option<u32> {
+        None
+    }
     pub fn nominal_rate(_name: &str) -> Option<f64> {
         None
     }
@@ -396,6 +399,10 @@ mod mac {
             }
         }
         get::<f64>(id, NOMINAL_RATE, GLOBAL)
+    }
+
+    pub fn actual_buffer_frames(name: &str) -> Option<u32> {
+        get::<u32>(find(name)?, BUFFER_FRAME_SIZE, GLOBAL)
     }
 
     pub fn nominal_rate(name: &str) -> Option<f64> {

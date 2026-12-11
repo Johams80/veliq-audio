@@ -2,13 +2,14 @@ import { useEffect, type JSX } from 'react';
 import { APP_CONFIG, type TabId } from './config/app.config';
 import { applyTheme } from './config/theme';
 import { BrandMark } from './components/shell/BrandMark';
-import { FileDrop, FilePickerButton } from './components/shell/FileDrop';
+import { FileDrop, ImportMenu } from './components/shell/FileDrop';
 import { Stage } from './components/shell/Stage';
 import { Tabs } from './components/shell/Tabs';
 import { Icon, ICONS } from './components/transport/PlaybackControls';
 import { PlayerBar } from './components/transport/PlayerBar';
-import { toggleScreenMode } from './platform/screenMode.web';
-import { useEngineStore, wireEngineEvents } from './state/engine.store';
+import { toggleMiniPlayer, toggleScreenMode } from './platform/screenMode.web';
+import { MiniPlayer } from './components/transport/MiniPlayer';
+import { restoreLastTrack, useEngineStore, wireEngineEvents } from './state/engine.store';
 import { useLibraryStore } from './state/library.store';
 import { useUiStore } from './state/ui.store';
 import { ListenView } from './views/listen/ListenView';
@@ -47,6 +48,7 @@ export function App() {
     wireEngineEvents();
     const st = useEngineStore.getState();
     st.refreshCapabilities();
+    restoreLastTrack();
     return st.startRouteWatcher();
   }, []);
 
@@ -54,6 +56,10 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'BUTTON' || target.getAttribute('role') === 'slider')) return;
+      if (e.key === 'Escape' && useUiStore.getState().screenMode === 'mini') {
+        void toggleMiniPlayer();
+        return;
+      }
       if (e.code === 'Space') {
         e.preventDefault();
         void useEngineStore.getState().togglePlay();
@@ -68,6 +74,14 @@ export function App() {
   const activeSub = ui.subTab[ui.activeTab];
   const sectionLabel = APP_CONFIG.tabs.find((t) => t.id === ui.activeTab)?.label;
 
+  if (ui.screenMode === 'mini') {
+    return (
+      <Stage>
+        <MiniPlayer />
+      </Stage>
+    );
+  }
+
   return (
     <Stage>
       <FileDrop>
@@ -78,7 +92,11 @@ export function App() {
               <Tabs tabs={APP_CONFIG.tabs} active={ui.activeTab} onSelect={(id) => ui.setTab(id as TabId)} ariaLabel="Main sections" level="top" idPrefix="top" icons={TAB_ICONS} />
             </nav>
             <div className="app__actions">
-              <FilePickerButton mode="files" className="btn btn--ghost" label={<><Icon d={ICONS.import} /> Import</>} />
+              <ImportMenu className="btn btn--ghost" label={<><Icon d={ICONS.import} /> Import</>} />
+              <button type="button" className="btn btn--ghost" onClick={() => void toggleMiniPlayer()} aria-label="Switch to mini player" title="Mini player" data-testid="mini-player-toggle">
+                <Icon d={ICONS.mini} />
+                <span className="hide-compact">Mini player</span>
+              </button>
               <button
                 type="button"
                 className={`btn btn--ghost${ui.screenMode === 'fullscreen' ? ' is-on' : ''}`}

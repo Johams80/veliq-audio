@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState, type DragEvent, type ReactNode } from 'react';
-import { APP_CONFIG } from '../../config/app.config';
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type ReactNode } from 'react';
+import { supportedFileExtensions } from '../../audio/io/decode';
 import { filesFromDataTransfer, filesFromInput, supportsFolderInput, type IncomingFile } from '../../audio/io/folderScan';
 import { useEngineStore } from '../../state/engine.store';
 import { useLibraryStore } from '../../state/library.store';
 
-export const ACCEPT = APP_CONFIG.audio.supportedExtensions.map((e) => `.${e}`).join(',') + ',audio/*';
+const acceptedFiles = () => supportedFileExtensions().map((ext) => `.${ext}`).join(',');
 
 /** Adds files to the library; loads the first new one if nothing is loaded yet. */
 export async function ingestFiles(files: Iterable<IncomingFile | File>): Promise<void> {
@@ -38,7 +38,7 @@ export function FilePickerButton({ mode = 'files', label, className = 'btn' }: F
       <input
         ref={input}
         type="file"
-        accept={folder ? undefined : ACCEPT}
+        accept={folder ? undefined : acceptedFiles()}
         multiple
         hidden
         data-testid={folder ? 'folder-input' : 'file-input'}
@@ -48,6 +48,70 @@ export function FilePickerButton({ mode = 'files', label, className = 'btn' }: F
         }}
       />
     </>
+  );
+}
+
+/** One Import button that offers both pickers: a browser file dialog can choose files or a folder, never both. */
+export function ImportMenu({ label, className = 'btn' }: { label: ReactNode; className?: string }) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLSpanElement>(null);
+  const files = useRef<HTMLInputElement>(null);
+  const folder = useRef<HTMLInputElement>(null);
+  const folders = supportsFolderInput();
+
+  useEffect(() => {
+    if (folder.current) folder.current.setAttribute('webkitdirectory', '');
+  }, [folders]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (e: PointerEvent) => {
+      if (!root.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointer);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onPointer);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const pick = (input: HTMLInputElement | null) => {
+    setOpen(false);
+    input?.click();
+  };
+  const onChange = (e: ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files) void ingestFiles(filesFromInput(e.target.files));
+    e.target.value = '';
+  };
+
+  return (
+    <span className="import-menu" ref={root}>
+      <button
+        type="button"
+        className={className}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => (folders ? setOpen((o) => !o) : files.current?.click())}
+      >
+        {label}
+      </button>
+      {open && (
+        <span className="import-menu__list" role="menu">
+          <button type="button" role="menuitem" className="import-menu__item" onClick={() => pick(files.current)}>
+            Files…
+          </button>
+          <button type="button" role="menuitem" className="import-menu__item" onClick={() => pick(folder.current)}>
+            Folder…
+          </button>
+        </span>
+      )}
+      <input ref={files} type="file" accept={acceptedFiles()} multiple hidden data-testid="menu-file-input" onChange={onChange} />
+      {folders && <input ref={folder} type="file" multiple hidden data-testid="menu-folder-input" onChange={onChange} />}
+    </span>
   );
 }
 

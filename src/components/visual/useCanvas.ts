@@ -22,9 +22,10 @@ export function useCanvasSurface() {
     if (!ctx) return;
     const resize = () => {
       const dpr = Math.min(3, window.devicePixelRatio || 1);
-      const rect = canvas.getBoundingClientRect();
-      const w = Math.max(1, Math.round(rect.width));
-      const h = Math.max(1, Math.round(rect.height));
+      // Layout size, not getBoundingClientRect: the stage's fit-scale transform would shrink the backing
+      // store (e.g. on the first frame after the mini player), and a transform change never fires the ResizeObserver.
+      const w = Math.max(1, canvas.clientWidth);
+      const h = Math.max(1, canvas.clientHeight);
       if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
         canvas.width = Math.round(w * dpr);
         canvas.height = Math.round(h * dpr);

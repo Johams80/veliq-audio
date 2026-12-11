@@ -21,6 +21,8 @@ export interface HardwareKnobProps {
   disabled?: boolean;
   /** Short description for assistive tech (what the control changes). */
   description?: string;
+  /** Lit arc from the default value to the current one. Off where the position alone says it all (volume). */
+  showArc?: boolean;
 }
 
 const DOUBLE_TAP_MS = 300;
@@ -154,7 +156,7 @@ export function HardwareKnob(props: HardwareKnobProps) {
         onWheel={onWheel}
         onKeyDown={onKeyDown}
       >
-        <KnobVisual angle={angle} detent={detent} accentVar={accentVar} />
+        <KnobVisual angle={angle} detent={detent} accentVar={accentVar} showArc={props.showArc} />
       </div>
       <div className="hw-knob__readout" aria-hidden="true">
         {fmt(value)}
@@ -185,7 +187,7 @@ function metalStyle(metal: Metal, accentVar: string, size: number): CSSPropertie
 }
 
 /** Purely visual knob: scale ring + machined body. Rotation is driven by `angle` (degrees). */
-function KnobVisual({ angle, detent, accentVar }: { angle: number; detent: number; accentVar: string }) {
+function KnobVisual({ angle, detent, accentVar, showArc = true }: { angle: number; detent: number; accentVar: string; showArc?: boolean }) {
   const c = 50;
   return (
     <>
@@ -198,7 +200,7 @@ function KnobVisual({ angle, detent, accentVar }: { angle: number; detent: numbe
           return <line key={i} x1={c} y1={1.5} x2={c} y2={major ? 6 : 4.5} transform={`rotate(${a} ${c} ${c})`} className={`hw-knob__tick${major ? ' is-major' : ''}`} />;
         })}
         <path d={arcPath(c, c, 44.5, -135, 135)} className="hw-knob__track" />
-        {Math.abs(angle - detent) > 0.5 && <path d={arcPath(c, c, 44.5, Math.min(detent, angle), Math.max(detent, angle))} className="hw-knob__arc" stroke={accentVar} />}
+        {showArc && Math.abs(angle - detent) > 0.5 && <path d={arcPath(c, c, 44.5, Math.min(detent, angle), Math.max(detent, angle))} className="hw-knob__arc" stroke={accentVar} />}
         {/* Centre-detent notch: a short bright tick at the default value */}
         <line x1={c} y1={-1.5} x2={c} y2={2.5} transform={`rotate(${detent} ${c} ${c})`} className="hw-knob__detent" />
       </svg>

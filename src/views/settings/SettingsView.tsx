@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, type CSSProperties } from 'react';
 import { APP_CONFIG, type FftSize, type KnobFinish, type RouteProfileId } from '../../config/app.config';
 import { THEME_DEFAULTS } from '../../config/theme';
 import { samplesToMs } from '../../audio/engine/latency';
@@ -7,7 +7,7 @@ import { KnobSwatch } from '../../components/hardware/HardwareKnob';
 import { PresetSelector, type PresetOption } from '../../components/hardware/PresetSelector';
 import { CEILING_PRESETS, MODE_PRESETS, TARGET_PRESETS } from '../../components/hardware/presets';
 import { CapabilityBadge } from '../../components/shell/CapabilityBadge';
-import { toggleScreenMode } from '../../platform/screenMode.web';
+import { goToScreenMode } from '../../platform/screenMode.web';
 import { useEngineStore } from '../../state/engine.store';
 import { useLibraryStore } from '../../state/library.store';
 import { FilePickerButton } from '../../components/shell/FileDrop';
@@ -55,11 +55,37 @@ function Toggle({ checked, onChange, label, hint }: { checked: boolean; onChange
 
 function PlaybackPanel() {
   const lib = useLibraryStore();
+  const native = useEngineStore((st) => st.native !== null);
   return (
     <div className="grid-2">
       <section className="panel">
         <h3>Playback</h3>
         <Toggle label="Continue to next track" hint="When a track ends, play the next one in the queue." checked={lib.autoAdvance} onChange={lib.setAutoAdvance} />
+        <div className="setting-slider">
+          <div className="setting-slider__head">
+            <label className="setting-row__label" htmlFor="crossfade-slider">
+              Crossfade
+            </label>
+            <span className="mono setting-slider__value">{lib.crossfadeSec === 0 ? 'Off' : `${lib.crossfadeSec} s`}</span>
+          </div>
+          <input
+            id="crossfade-slider"
+            type="range"
+            className="seek__range"
+            min={0}
+            max={APP_CONFIG.audio.trackCrossfadeMaxSec}
+            step={1}
+            value={lib.crossfadeSec}
+            disabled={!lib.autoAdvance}
+            onChange={(e) => lib.setCrossfadeSec(Number(e.target.value))}
+            style={{ '--progress': `${(lib.crossfadeSec / APP_CONFIG.audio.trackCrossfadeMaxSec) * 100}%` } as CSSProperties}
+            aria-valuetext={lib.crossfadeSec === 0 ? 'Off' : `${lib.crossfadeSec} seconds`}
+          />
+          <span className="muted small setting-toggle__hint">
+            Overlap the end of each track with the start of the next. At 0 every track plays untouched end to end.
+            {native ? ' In the native app, tracks at different sample rates change over without overlap, so output stays bit-perfect.' : ''}
+          </span>
+        </div>
         <Toggle label="Shuffle" hint="Pick the next track at random from the queue." checked={lib.shuffle} onChange={() => lib.toggleShuffle()} />
         <label className="setting-toggle">
           <span>
@@ -90,13 +116,12 @@ function LoudnessPanel() {
     <div className="grid-2">
       <section className="panel">
         <h3>Normalization</h3>
-        <Toggle label="Normalize loudness" hint="Measures each track (ITU-R BS.1770 loudness, 4× oversampled true peak) and brings it to the target; the true-peak limiter shaves any peaks that pushes over the ceiling." checked={s.normalize.enabled} onChange={(v) => s.setNormalize({ enabled: v })} />
+        <Toggle label="Normalize loudness" hint="Measures each track’s loudness and true peak to apply gain within the available headroom." checked={s.normalize.enabled} onChange={(v) => s.setNormalize({ enabled: v })} />
         <div className="row">
           <PresetSelector label="Normalize mode (settings)" value={s.normalize.mode} options={MODE_PRESETS} onChange={(v) => s.setNormalize({ mode: v })} disabled={!s.normalize.enabled} />
         </div>
         <p className="small muted">
-          Max clean raises every song until its true peak meets the limiter ceiling: the loudest it can play with zero limiting at flat tone (songs differ in loudness). Tone boosts never lower the gain; the limiter catches any peaks they add. Target brings every song to a LUFS level,
-          with the limiter taking up to 8 dB off the peaks where needed.
+          Max clean uses the available true-peak headroom. Target aims for the selected loudness while preserving the track’s dynamics.
         </p>
         {s.normalize.mode === 'target' && (
           <div className="row">
@@ -107,15 +132,15 @@ function LoudnessPanel() {
       <section className="panel">
         <h3>A/B</h3>
         <Toggle
-          label="Level-matched A/B"
-          hint="With normalize on, the Original is played at the same loudness as the result, so A/B compares sound, not volume."
+          label="Match normalization gain"
+          hint="Applies the same normalization gain to Original. EQ, crossfeed, and limiting can still change perceived loudness."
           checked={s.staging.levelMatch}
           onChange={(v) => s.setStaging({ levelMatch: v })}
         />
       </section>
       <section className="panel">
         <h3>Protection</h3>
-        <Toggle label="True-peak limiter" hint="Holds every peak at the ceiling; in Target mode it shaves the peaks a loud target pushes over." checked={s.limiterEnabled} onChange={s.setLimiterEnabled} />
+        <Toggle label="True-peak limiter" hint="Look-ahead protection on the Processed path. Original bypasses it." checked={s.limiterEnabled} onChange={s.setLimiterEnabled} />
         <div className="row">
           <span className="muted small">Ceiling</span>
           <PresetSelector label="Limiter ceiling (settings)" value={s.ceilingDbtp} options={CEILING_PRESETS} onChange={s.setCeilingDbtp} disabled={!s.limiterEnabled} />
@@ -130,7 +155,7 @@ function LibraryPanel() {
   return (
     <div className="grid-2">
       <section className="panel">
-        <h3>This session</h3>
+        <h3>Local library</h3>
         <p className="small">
           {lib.items.length} tracks · {lib.queue.length} in queue
         </p>
@@ -141,14 +166,16 @@ function LibraryPanel() {
             Clear library
           </button>
         </div>
-        <p className="small muted">Browsers can’t reopen your files on the next visit, so tracks are imported per session. The desktop app will remember and re-scan folders.</p>
+        <p className="small muted">VELIQ saves a local copy of imported files and restores the queue on startup. Clearing the library removes those copies.</p>
+        {lib.storageStatus === 'saving' && <p className="small muted" role="status">Saving library…</p>}
+        {lib.storageError && <p className="notice small" role="alert">Library storage failed. Recent changes may only last for this session. {lib.storageError}</p>}
       </section>
       <section className="panel">
         <h3>Saved on this device</h3>
         <p className="small">
           {lib.favorites.length} favorites · {lib.playlists.length} playlists · loudness for {Object.keys(lib.loudness).length} tracks
         </p>
-        <p className="small muted">These are stored by file path and size, and reconnect automatically when you import the same files again.</p>
+        <p className="small muted">Favorites, playlists, and loudness data follow the track’s import path and size.</p>
         <button type="button" className="btn btn--danger" onClick={() => lib.forgetLoudness()} disabled={Object.keys(lib.loudness).length === 0}>
           Forget measured loudness
         </button>
@@ -183,7 +210,7 @@ function NativeOutputPanel() {
               {n.converted
                 ? ' (converted: the device cannot run at the file’s rate)'
                 : n.upsampled
-                  ? ` · upsampled ${n.upsampleFactor}×, the highest rate this device runs`
+                  ? ` · upsampled ${n.upsampleFactor}× before DSP`
                   : n.sourceRate > 0 && n.sourceRate === n.deviceRate
                     ? ' · file’s own rate'
                     : ''}
@@ -192,7 +219,7 @@ function NativeOutputPanel() {
           <tr>
             <td>Bit depth</td>
             <td data-k="native-bits">
-              engine 64-bit float math → 32-bit float stream → {n.deviceBits ? `${n.deviceBits}-bit ${n.deviceFloat ? 'float' : 'integer'} at the hardware (its highest format)` : 'hardware format not reported'}
+              engine 64-bit float math → 32-bit float stream → {n.deviceBits ? `${n.deviceBits}-bit ${n.deviceFloat ? 'float' : 'integer'} reported at the hardware` : 'hardware format not reported'}
             </td>
           </tr>
           <tr>
@@ -202,12 +229,20 @@ function NativeOutputPanel() {
           <tr>
             <td>Buffer</td>
             <td data-k="native-buffer">
-              {n.bufferFrames} frames{bufMs ? ` = ${bufMs.toFixed(1)} ms` : ''} · set automatically for the stream rate
-              {n.bufferFixed ? '' : ' (the device used its own default)'}
+              {n.bufferFrames > 0 ? `${n.bufferFrames} frames · ${bufMs.toFixed(1)} ms` : 'Actual size unavailable'}
+              {!n.bufferFixed && ' · device default'}
             </td>
           </tr>
         </tbody>
       </table>
+      <div className="segmented" role="radiogroup" aria-label="Native output buffer">
+        {[0, 20, 50, 100, 200].map((ms) => (
+          <button key={ms} type="button" role="radio" aria-checked={s.outputBufferMs === ms} className={s.outputBufferMs === ms ? 'is-on' : undefined} onClick={() => void s.setOutputBuffer(ms)}>
+            {ms === 0 ? 'Automatic' : `${ms} ms`}
+          </button>
+        ))}
+      </div>
+      <p className="small muted">The device may round or decline a buffer request.</p>
       {n.exclusiveSupported ? (
         <label className="toggle">
           <input type="checkbox" checked={s.exclusive} onChange={(e) => void s.setExclusive(e.target.checked)} />
@@ -220,8 +255,7 @@ function NativeOutputPanel() {
       <label className="toggle">
         <input type="checkbox" checked={n.upsample} onChange={(e) => void s.setUpsample(e.target.checked)} />
         <span>
-          Upsample to the highest rate this device runs (an integer multiple of the file’s rate: 44.1 kHz → 88.2 / 176.4 / 352.8 kHz). A band-limited filter, flat to 20 kHz, does the
-          reconstruction in VELIQ instead of in the DAC. It adds no detail beyond what the file holds; turn it off to play every file at its own rate.
+          Opt in to band-limited upsampling by a supported integer multiple before processing. With this off, VELIQ requests the source rate when the device supports it.
         </span>
       </label>
     </section>
@@ -398,11 +432,11 @@ function DspPanel() {
 }
 
 const VU_REFERENCE_PRESETS: readonly PresetOption<string>[] = [
-  { value: 'auto', label: 'Auto', hint: 'Follows level' },
+  { value: 'auto', label: 'Auto', hint: 'Follows track level' },
   ...APP_CONFIG.meter.vuReferenceOptions.map((v) => ({
     value: String(v),
     label: `${v} dBFS`,
-    hint: v === -18 ? 'Studio' : v === -14 ? 'Streaming' : 'Loud',
+    hint: v === -18 ? 'Studio' : undefined,
   })),
 ];
 
@@ -420,8 +454,8 @@ function VuReferencePanel() {
         onChange={(v) => setVuReference(v === 'auto' ? 'auto' : Number(v))}
       />
       <p className="small muted">
-        Now: 0 VU = {vu.dbfs} dBFS. Auto sets 0 VU to the level you are listening at (the Normalize target, or the track’s own loudness when Normalize is off), so music
-        swings around 0 instead of pinning. Fixed values suit calibrated studio work. Needle ballistics: {APP_CONFIG.meter.vuIntegrationMs} ms.
+        Now 0 VU = {vu.dbfs} dBFS. Auto leaves {APP_CONFIG.meter.vuAutoHeadroomDb} dB above the estimated track loudness.
+        Higher references give loud tracks more room on the dial. Needle response is {APP_CONFIG.meter.vuIntegrationMs} ms.
       </p>
     </section>
   );
@@ -466,13 +500,13 @@ function AppearancePanel() {
               role="radio"
               aria-checked={ui.screenMode === m}
               className={ui.screenMode === m ? 'is-on' : undefined}
-              onClick={() => ui.screenMode !== m && void toggleScreenMode()}
+              onClick={() => void goToScreenMode(m)}
             >
-              {m === 'default' ? 'Default (locked)' : 'Fullscreen'}
+              {m === 'default' ? 'Default (locked)' : m === 'fullscreen' ? 'Fullscreen' : 'Mini player'}
             </button>
           ))}
         </div>
-        <p className="small muted">Default mode locks the layout to a size derived from your display; resizing the window scales it instead of reflowing.</p>
+        <p className="small muted">Default mode locks the layout to a size derived from your display; resizing the window scales it instead of reflowing. The mini player keeps just the transport in a small window that stays on top (in a browser it is shown inside the page).</p>
       </section>
       <VuReferencePanel />
     </div>

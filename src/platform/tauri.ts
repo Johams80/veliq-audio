@@ -31,13 +31,14 @@ export interface NativeOutputInfo {
   sourceRate: number;
   /** The device could not run at the file's rate, so the track was converted. */
   converted: boolean;
+  playbackPeakDbtp: number | null;
   /** Upsampling to the highest rate the device supports is on. */
   upsample: boolean;
   /** This track plays upsampled (an integer multiple of its own rate). */
   upsampled: boolean;
   /** Rate the engine runs at (meters, positions and latency are in these samples). */
   engineRate: number;
-  /** Stream rate ÷ engine rate (1 = not upsampled). */
+  /** Stream rate ÷ the selected base rate (1 = not upsampled). */
   upsampleFactor: number;
   /** Bits per sample the hardware runs at (0 = not reported), and whether that is float. */
   deviceBits: number;
@@ -63,12 +64,32 @@ interface TauriWindow {
   isFullscreen(): Promise<boolean>;
   setResizable(on: boolean): Promise<void>;
   setSize(size: unknown): Promise<void>;
+  setMinSize(size: unknown): Promise<void>;
+  setAlwaysOnTop(on: boolean): Promise<void>;
+  setPosition(position: unknown): Promise<void>;
+  outerPosition(): Promise<PhysicalPoint>;
+  outerSize(): Promise<PhysicalExtent>;
+}
+interface PhysicalPoint {
+  x: number;
+  y: number;
+}
+interface PhysicalExtent {
+  width: number;
+  height: number;
+}
+interface TauriMonitor {
+  position: PhysicalPoint;
+  size: PhysicalExtent;
+  /** Screen minus menu bar / dock / taskbar (newer Tauri versions). */
+  workArea?: { position: PhysicalPoint; size: PhysicalExtent };
+  scaleFactor: number;
 }
 interface TauriGlobals {
   core: { invoke: Invoke };
   event: { listen: Listen };
-  window: { getCurrentWindow(): TauriWindow };
-  dpi?: { LogicalSize: new (width: number, height: number) => unknown };
+  window: { getCurrentWindow(): TauriWindow; currentMonitor?(): Promise<TauriMonitor | null> };
+  dpi?: { LogicalSize: new (width: number, height: number) => unknown; PhysicalPosition?: new (x: number, y: number) => unknown };
 }
 
 function globals(): TauriGlobals | null {
@@ -97,15 +118,67 @@ export function nativeWindow(): TauriWindow | null {
   return globals()?.window.getCurrentWindow() ?? null;
 }
 
-/** Default screen mode in the native app: window sized to the locked stage and not resizable. */
-export async function lockNativeWindow(width: number, height: number): Promise<void> {
+/**
+ * Default and mini screen modes in the native app: window sized to the locked stage and not resizable.
+ * The mini player also drops the window's minimum size (so it can shrink) and floats above other windows.
+ */
+export function lockNativeWindow(width: number, height: number, opts: { mini?: boolean } = {}): Promise<void> {
+  // One window change at a time: overlapping locks (default ↔ mini) would interleave their resizes.
+  lockQueue = lockQueue.then(() => applyWindowLock(width, height, opts)).catch(() => undefined);
+  return lockQueue;
+}
+
+let lockQueue: Promise<void> = Promise.resolve();
+
+async function applyWindowLock(width: number, height: number, opts: { mini?: boolean }): Promise<void> {
   const g = globals();
   const w = g?.window.getCurrentWindow();
   if (!g || !w) return;
+  const mini = opts.mini === true;
   if (await w.isFullscreen()) await w.setFullscreen(false);
   await w.setResizable(true);
-  if (g.dpi) await w.setSize(new g.dpi.LogicalSize(Math.round(width), Math.round(height)));
+  if (g.dpi) {
+    const size = new g.dpi.LogicalSize(Math.round(width), Math.round(height));
+    // The window's minimum must allow the mini size before resizing; restore no minimum otherwise (the size is locked anyway).
+    await w.setMinSize(mini ? size : null);
+    await w.setSize(size);
+  }
+  await w.setAlwaysOnTop(mini);
   await w.setResizable(false);
+  // Entering the mini player: remember where the full window was, then park in the lower-right corner.
+  // Leaving it: put the full window back where it was.
+  if (mini && !inMini) {
+    inMini = true;
+    fullWindowPosition = await w.outerPosition().catch(() => null);
+    await moveToLowerRight(g, w).catch(() => undefined);
+  } else if (mini) {
+    await moveToLowerRight(g, w).catch(() => undefined);
+  } else if (inMini) {
+    inMini = false;
+    if (fullWindowPosition && g.dpi?.PhysicalPosition) await w.setPosition(new g.dpi.PhysicalPosition(fullWindowPosition.x, fullWindowPosition.y)).catch(() => undefined);
+    fullWindowPosition = null;
+  }
+}
+
+let inMini = false;
+let fullWindowPosition: PhysicalPoint | null = null;
+/** Gap between the mini player and the screen edges (logical px). */
+const MINI_MARGIN = 16;
+
+async function moveToLowerRight(g: TauriGlobals, w: TauriWindow): Promise<void> {
+  const monitor = await g.window.currentMonitor?.();
+  if (!monitor || !g.dpi?.PhysicalPosition) return;
+  const area = monitor.workArea ?? { position: monitor.position, size: monitor.size };
+  const outer = await w.outerSize();
+  const margin = Math.round(MINI_MARGIN * monitor.scaleFactor);
+  const x = area.position.x + area.size.width - outer.width - margin;
+  const y = area.position.y + area.size.height - outer.height - margin;
+  await w.setPosition(new g.dpi.PhysicalPosition(Math.max(area.position.x, x), Math.max(area.position.y, y)));
+}
+
+/** Fullscreen never floats on top: clear the mini player's always-on-top. */
+export async function releaseAlwaysOnTop(): Promise<void> {
+  await nativeWindow()?.setAlwaysOnTop(false);
 }
 
 // ---- latest native output facts, for capabilities and Settings --------------

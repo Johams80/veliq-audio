@@ -106,6 +106,11 @@ export function sharedTelemetryAvailable(env: CapabilityEnv): boolean {
   return env.hasSharedArrayBuffer && env.crossOriginIsolated;
 }
 
+const outputVisuals = [
+  { id: 'visual.outputLoudness', label: 'Output loudness and sample peak', detail: 'K-weighted loudness and measured sample peaks in the selected playback path.' },
+  { id: 'visual.stereo', label: 'Stereo and phase analysis', detail: 'Real output PCM drives the oscilloscope, vectorscope, phase correlation, balance, and mid/side energy ratio.' },
+] as const;
+
 export function detectCapabilities(env: CapabilityEnv): Capability[] {
   if (env.native) return detectNativeCapabilities(env, env.native);
   const { platform } = env;
@@ -164,11 +169,19 @@ export function detectCapabilities(env: CapabilityEnv): Capability[] {
     detectedBy: 'AudioWorklet engine',
   });
   add({
+    id: 'dsp.trackCrossfade',
+    group: 'dsp',
+    label: 'Track crossfade',
+    status: env.hasAudioWorklet ? U.REALTIME_JS : U.UNSUPPORTED_ON_PLATFORM,
+    detail: 'Optional (off by default). The outgoing and incoming tracks are mixed at the source with equal-power gains; each keeps its own normalize gain. Off, tracks play untouched end to end.',
+    detectedBy: 'AudioWorklet engine',
+  });
+  add({
     id: 'dsp.limiter',
     group: 'dsp',
     label: 'True-peak output limiter',
     status: env.hasAudioWorklet ? U.REALTIME_JS : U.UNSUPPORTED_ON_PLATFORM,
-    detail: 'End of the processed path (in Target mode it shaves the peaks a loud target pushes over): 4× oversampled (BS.1770-style) look-ahead true-peak limiter. Holds the ceiling for content within the detector passband (~20 kHz at 48 kHz); energy above that, which no 4× meter fully sees, can read slightly higher on an ideal reconstruction. Sample peaks never exceed the ceiling.',
+    detail: 'End of the processed path: 4× oversampled (BS.1770-style) look-ahead true-peak limiter. Holds the ceiling for content within the detector passband (~20 kHz at 48 kHz); energy above that, which no 4× meter fully sees, can read slightly higher on an ideal reconstruction. Sample peaks never exceed the ceiling.',
     detectedBy: 'AudioWorklet engine',
   });
   add({
@@ -176,7 +189,7 @@ export function detectCapabilities(env: CapabilityEnv): Capability[] {
     group: 'dsp',
     label: 'Clean loudness normalization',
     status: env.hasWorker ? U.REALTIME_JS : U.UNSUPPORTED_ON_PLATFORM,
-    detail: 'BS.1770 loudness and 4× oversampled true peak are measured per track in a worker; the gain brings each song to the target, and the true-peak limiter shaves peaks pushed over the ceiling (up to 8 dB; Max clean never limits).',
+    detail: 'BS.1770 loudness and 4× oversampled true peak are measured per track in a worker; normalization applies gain within measured headroom.',
     detectedBy: 'analysis worker + AudioWorklet engine',
   });
   add({
@@ -275,6 +288,17 @@ export function detectCapabilities(env: CapabilityEnv): Capability[] {
     detectedBy: 'telemetry transport',
   });
 
+  for (const { id, label, detail } of outputVisuals) {
+    add({
+      id,
+      group: 'visual',
+      label,
+      status: env.hasAudioWorklet ? U.REALTIME_JS : U.UNSUPPORTED_ON_PLATFORM,
+      detail,
+      detectedBy: 'AudioWorklet output telemetry',
+    });
+  }
+
   // ---------------------------------------------------------------- screen
   add({
     id: 'screen.defaultLock',
@@ -312,7 +336,7 @@ export function detectCapabilities(env: CapabilityEnv): Capability[] {
     status: env.hasDirectoryInput || env.hasEntriesApi ? U.BEST_EFFORT_BROWSER : U.UNSUPPORTED_ON_PLATFORM,
     detail:
       env.hasDirectoryInput || env.hasEntriesApi
-        ? `Folders are read recursively when you pick${env.hasEntriesApi ? ' or drop' : ''} them. A browser cannot remember or re-scan a folder on the next visit; that needs the native app.`
+        ? `Folders are read recursively when you pick${env.hasEntriesApi ? ' or drop' : ''} them. VELIQ saves copies of imported tracks. Re-import the folder to pick up new files.`
         : 'This browser cannot open folders; pick individual files instead.',
     detectedBy: "'webkitdirectory' in HTMLInputElement.prototype / DataTransferItem.webkitGetAsEntry",
   });
@@ -385,11 +409,19 @@ function detectNativeCapabilities(env: CapabilityEnv, n: NativeOutputInfo): Capa
     detectedBy: 'native engine',
   });
   add({
+    id: 'dsp.trackCrossfade',
+    group: 'dsp',
+    label: 'Track crossfade',
+    status: U.REALTIME_NATIVE,
+    detail: 'Optional (off by default), on the native audio thread with equal-power gains. Only between tracks at the same stream rate: a sample-rate change reopens the output (bit-perfect switching), so those tracks change over without overlap.',
+    detectedBy: 'native engine',
+  });
+  add({
     id: 'dsp.limiter',
     group: 'dsp',
     label: 'True-peak output limiter',
     status: U.REALTIME_NATIVE,
-    detail: 'End of the processed path (in Target mode it shaves the peaks a loud target pushes over): 4× oversampled look-ahead true-peak limiter, bit-identical in behaviour to the web engine.',
+    detail: 'End of the processed path: 4× oversampled look-ahead true-peak limiter, at the native render rate, after VELIQ’s rate conversion.',
     detectedBy: 'native engine',
   });
   add({
@@ -397,7 +429,7 @@ function detectNativeCapabilities(env: CapabilityEnv, n: NativeOutputInfo): Capa
     group: 'dsp',
     label: 'Clean loudness normalization',
     status: U.REALTIME_NATIVE,
-    detail: 'BS.1770 loudness and true peak are measured natively; Target mode reaches the target with the limiter shaving peaks (up to 8 dB); Max clean never limits.',
+    detail: 'BS.1770 loudness and true peak are measured natively; Both modes keep normalization gain within measured headroom.',
     detectedBy: 'native engine',
   });
   add({
@@ -465,7 +497,7 @@ function detectNativeCapabilities(env: CapabilityEnv, n: NativeOutputInfo): Capa
     group: 'output',
     label: 'Output latency reporting',
     status: U.REALTIME_NATIVE,
-    detail: `Buffer: ${n.bufferFrames} frames${n.bufferFixed ? '' : ' requested (the device used its default)'}${n.streamRate ? ` = ${((1000 * n.bufferFrames) / n.streamRate).toFixed(1)} ms` : ''}, plus VELIQ’s chain latency.`,
+    detail: n.bufferFrames > 0 && n.streamRate > 0 ? `Device buffer: ${n.bufferFrames} frames (${((1000 * n.bufferFrames) / n.streamRate).toFixed(1)} ms), plus VELIQ’s chain latency.` : 'The device did not report its buffer size. VELIQ reports its own chain latency.',
     detectedBy: 'native stream config',
   });
   add({
@@ -476,6 +508,9 @@ function detectNativeCapabilities(env: CapabilityEnv, n: NativeOutputInfo): Capa
     detail: 'Native STFT (Blackman-Harris, 75 % overlap); the latest column is sent with each telemetry event.',
     detectedBy: 'native engine',
   });
+  for (const { id, label, detail } of outputVisuals) {
+    add({ id, group: 'visual', label, status: U.REALTIME_NATIVE, detail, detectedBy: 'native output telemetry' });
+  }
   add({
     id: 'screen.defaultLock',
     group: 'screen',
@@ -496,7 +531,7 @@ function detectNativeCapabilities(env: CapabilityEnv, n: NativeOutputInfo): Capa
   for (const c of detectCapabilities({ ...env, native: null })) {
     if (c.group === 'library') caps.push(c);
   }
-  for (const p of CODEC_PROBES) {
+  for (const p of [...CODEC_PROBES, { id: 'aiff', label: 'AIFF (PCM)' }]) {
     const supported = p.id !== 'ogg-opus';
     add({
       id: `codec.${p.id}`,

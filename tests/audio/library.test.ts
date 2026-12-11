@@ -32,6 +32,15 @@ describe('folder import', () => {
     expect(useLibraryStore.getState().items).toHaveLength(3);
   });
 
+  it('assigns a stable id and deduplicates files within a single import', () => {
+    const lib = useLibraryStore.getState();
+    const [first] = lib.addFiles([f('Album/Track.flac'), f('Album/Track.flac')]);
+    expect(useLibraryStore.getState().queue).toEqual([first.id]);
+    lib.remove(first.id);
+    const [again] = lib.addFiles([f('Album/Track.flac')]);
+    expect(again.id).toBe(first.id);
+  });
+
   it('plain File objects (no folder) are accepted', () => {
     const added = useLibraryStore.getState().addFiles([new File([new Uint8Array(4)], 'loose.wav')]);
     expect(added[0]).toMatchObject({ path: 'loose.wav', folder: '' });

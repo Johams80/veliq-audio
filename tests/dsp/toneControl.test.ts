@@ -48,9 +48,47 @@ describe('Tone controls', () => {
     expect(Math.abs(biquadResponseDb(c, 300, SR))).toBeLessThan(0.1);
   });
 
+  it.each([8000, 16000, 22050])('keeps the treble shelf stable at %i Hz', (rate) => {
+    const tc = new ToneControl(rate);
+    tc.set({ bassDb: 0, trebleDb: 6, balance: 0 });
+    const midpoint = Math.min(TREBLE_HZ, rate * 0.45);
+    const frame = new Float64Array(2);
+    let src = 0;
+    let out = 0;
+    for (let i = 0; i < rate; i++) {
+      const input = 0.1 * Math.sin((2 * Math.PI * midpoint * i) / rate);
+      frame.fill(input);
+      tc.processFrame(frame);
+      if (i >= rate / 2) {
+        src += input ** 2;
+        out += frame[0] ** 2;
+      }
+    }
+    expect(10 * Math.log10(out / src)).toBeCloseTo(3, 2);
+  });
+
+  it('crossfades knob moves and returns to exact unity after repeated changes', () => {
+    const tc = new ToneControl(SR);
+    const flat = { bassDb: 0, trebleDb: 0, balance: 0 };
+    const frame = new Float64Array(2);
+    tc.set({ ...flat, trebleDb: 12 });
+    frame.fill(0.25);
+    tc.processFrame(frame);
+    expect(frame[0]).toBe(0.25);
+    tc.set({ ...flat, bassDb: 6 });
+    tc.set(flat);
+    for (let i = 0; i < SR * 0.05; i++) {
+      frame.fill(0.25);
+      tc.processFrame(frame);
+    }
+    expect(tc.isFlat).toBe(true);
+    expect(frame[0]).toBe(0.25);
+  });
+
   it('balance: centre keeps unity on both channels; hard left silences the right', () => {
     const tc = new ToneControl(SR);
     tc.set({ bassDb: 0, trebleDb: 0, balance: -1 });
+    tc.snap();
     const f = Float64Array.of(0.5, 0.5);
     tc.processFrame(f);
     expect(f[0]).toBe(0.5);

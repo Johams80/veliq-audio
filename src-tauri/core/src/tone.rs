@@ -46,7 +46,7 @@ pub enum Shelf {
 pub fn shelf_coeffs(kind: Shelf, fc: f64, gain_db: f64, fs: f64) -> Coeffs {
     let slope = 0.7;
     let a = 10f64.powf(gain_db / 40.0);
-    let w0 = 2.0 * std::f64::consts::PI * fc / fs;
+    let w0 = 2.0 * std::f64::consts::PI * fc.min(0.45 * fs) / fs;
     let (sin, cos) = w0.sin_cos();
     let alpha = (sin / 2.0) * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).sqrt();
     let sq = 2.0 * a.sqrt() * alpha;
@@ -112,77 +112,137 @@ impl Biquad {
         self.s2 = c.b2 * x - c.a2 * y;
         y
     }
-    fn reset(&mut self) {
-        self.s1 = 0.0;
-        self.s2 = 0.0;
+}
+
+struct ToneBank {
+    bass: [Biquad; 2],
+    treble: [Biquad; 2],
+    settings: ToneSettings,
+}
+
+impl ToneBank {
+    fn new() -> Self {
+        Self {
+            bass: [Biquad::new(); 2],
+            treble: [Biquad::new(); 2],
+            settings: TONE_FLAT,
+        }
+    }
+
+    fn configure(&mut self, settings: ToneSettings, sample_rate: f64, from: Option<&Self>) {
+        let bass = shelf_coeffs(Shelf::Low, BASS_HZ, settings.bass_db, sample_rate);
+        let treble = shelf_coeffs(Shelf::High, TREBLE_HZ, settings.treble_db, sample_rate);
+        self.bass = [Biquad::new(); 2];
+        self.treble = [Biquad::new(); 2];
+        if let Some(bank) = from.filter(|bank| bank.settings.bass_db == settings.bass_db) {
+            self.bass = bank.bass;
+            if bank.settings.treble_db == settings.treble_db {
+                self.treble = bank.treble;
+            }
+        }
+        for filter in &mut self.bass {
+            filter.c = bass;
+        }
+        for filter in &mut self.treble {
+            filter.c = treble;
+        }
+        self.settings = settings;
+    }
+
+    #[inline]
+    fn process(&mut self, [mut left, mut right]: [f64; 2]) -> [f64; 2] {
+        let settings = self.settings;
+        if settings.bass_db != 0.0 {
+            left = self.bass[0].tick(left);
+            right = self.bass[1].tick(right);
+        }
+        if settings.treble_db != 0.0 {
+            left = self.treble[0].tick(left);
+            right = self.treble[1].tick(right);
+        }
+        if settings.balance > 0.0 {
+            left *= 1.0 - settings.balance;
+        } else if settings.balance < 0.0 {
+            right *= 1.0 + settings.balance;
+        }
+        [left, right]
     }
 }
 
 pub struct ToneControl {
-    fs: f64,
-    bass: [Biquad; 2],
-    treble: [Biquad; 2],
-    bass_on: bool,
-    treble_on: bool,
-    g_l: f64,
-    g_r: f64,
+    sample_rate: f64,
+    current: ToneBank,
+    next: ToneBank,
+    requested: ToneSettings,
+    remaining: usize,
+    duration: usize,
 }
 
 impl ToneControl {
     pub fn new(sample_rate: f64) -> Self {
-        ToneControl {
-            fs: sample_rate,
-            bass: [Biquad::new(); 2],
-            treble: [Biquad::new(); 2],
-            bass_on: false,
-            treble_on: false,
-            g_l: 1.0,
-            g_r: 1.0,
+        Self {
+            sample_rate,
+            current: ToneBank::new(),
+            next: ToneBank::new(),
+            requested: TONE_FLAT,
+            remaining: 0,
+            duration: (0.02 * sample_rate).round().max(1.0) as usize,
         }
     }
 
-    pub fn set(&mut self, t: ToneSettings) {
-        let bass = t.bass_db.clamp(-12.0, 12.0);
-        let treble = t.treble_db.clamp(-12.0, 12.0);
-        let bal = t.balance.clamp(-1.0, 1.0);
-        let (was_bass, was_treble) = (self.bass_on, self.treble_on);
-        self.bass_on = bass.abs() > 1e-3;
-        self.treble_on = treble.abs() > 1e-3;
-        let bc = shelf_coeffs(Shelf::Low, BASS_HZ, bass, self.fs);
-        let tc = shelf_coeffs(Shelf::High, TREBLE_HZ, treble, self.fs);
-        for b in self.bass.iter_mut() {
-            b.c = bc;
-            if !was_bass && self.bass_on {
-                b.reset();
-            }
+    pub fn set(&mut self, settings: ToneSettings) {
+        let shelf_gain = |db: f64| if db.abs() > 1e-3 { db.clamp(-12.0, 12.0) } else { 0.0 };
+        let normalized = ToneSettings {
+            bass_db: shelf_gain(settings.bass_db),
+            treble_db: shelf_gain(settings.treble_db),
+            balance: settings.balance.clamp(-1.0, 1.0),
+        };
+        if self.requested == normalized {
+            return;
         }
-        for b in self.treble.iter_mut() {
-            b.c = tc;
-            if !was_treble && self.treble_on {
-                b.reset();
-            }
+        self.requested = normalized;
+        if self.remaining == 0 {
+            self.start_transition();
         }
-        // Linear balance law: centre keeps both channels at unity.
-        self.g_l = if bal > 0.0 { 1.0 - bal } else { 1.0 };
-        self.g_r = if bal < 0.0 { 1.0 + bal } else { 1.0 };
+    }
+
+    fn start_transition(&mut self) {
+        if self.current.settings != self.requested {
+            self.next.configure(self.requested, self.sample_rate, Some(&self.current));
+            self.remaining = self.duration;
+        }
+    }
+
+    /// Load known settings immediately when constructing an engine.
+    pub fn snap(&mut self) {
+        self.current.configure(self.requested, self.sample_rate, None);
+        self.remaining = 0;
     }
 
     pub fn is_flat(&self) -> bool {
-        !self.bass_on && !self.treble_on && self.g_l == 1.0 && self.g_r == 1.0
+        self.remaining == 0 && self.current.settings == TONE_FLAT
     }
 
     #[inline]
     pub fn process_frame(&mut self, frame: &mut [f64; 2]) {
-        let (mut l, mut r) = (frame[0], frame[1]);
-        if self.bass_on {
-            l = self.bass[0].tick(l);
-            r = self.bass[1].tick(r);
+        if self.is_flat() {
+            return;
         }
-        if self.treble_on {
-            l = self.treble[0].tick(l);
-            r = self.treble[1].tick(r);
+        let input = *frame;
+        *frame = self.current.process(input);
+        if self.remaining == 0 {
+            return;
         }
-        frame[0] = l * self.g_l;
-        frame[1] = r * self.g_r;
+
+        let next = self.next.process(input);
+        let mix = (self.duration - self.remaining) as f64 / self.duration as f64;
+        for (sample, target) in frame.iter_mut().zip(next) {
+            *sample += (target - *sample) * mix;
+        }
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            std::mem::swap(&mut self.current, &mut self.next);
+            self.start_transition();
+        }
     }
 }

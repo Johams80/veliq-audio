@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
-use veliq_core::loudness::{analyze_loudness, quick_scan, waveform_peaks};
+use veliq_core::loudness::{analyze_with_peak, quick_scan, waveform_peaks};
 use veliq_core::Track;
 
 use output::{Ctl, EngineCmd, OutputInfo};
@@ -40,6 +40,7 @@ impl AppState {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScanOut {
+    true_peak_dbtp: Option<f64>,
     integrated_lufs: Option<f64>,
     sample_peak_dbfs: f64,
     clipped_samples: u64,
@@ -79,11 +80,25 @@ struct AnalysisEvent {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct OutputAnalysisEvent {
+    sample_rate: f64,
+    frames: usize,
+    weighted_power: f64,
+    left_power: f64,
+    right_power: f64,
+    cross_power: f64,
+    peak: f32,
+    samples: Vec<f32>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct TelemetryEvent {
     /// [peakL, peakR, meanSqL, meanSqR, absMeanL, absMeanR, limiterGain, frames], same as the web engine.
     meter: [f32; 8],
     /// Latest spectrum column in tenths of a dB (null if none since the last event).
     spectrum: Option<Vec<i16>>,
+    output_analysis: Option<OutputAnalysisEvent>,
     position: usize,
     playing: bool,
     ended: u32,
@@ -126,7 +141,7 @@ fn set_hw_volume(db: Option<f64>, state: State<'_, AppState>) -> Result<(), Stri
 async fn set_output(
     device: Option<String>,
     exclusive: bool,
-    buffer_frames: u32,
+    buffer_ms: u32,
     upsample: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<OutputInfo, String> {
@@ -134,8 +149,8 @@ async fn set_output(
     state.send(Ctl::SetOutput {
         device,
         exclusive,
-        buffer_frames,
-        upsample: upsample.unwrap_or(true),
+        buffer_ms,
+        upsample: upsample.unwrap_or(false),
         reply: tx,
     })?;
     tauri::async_runtime::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(20)))
@@ -163,6 +178,10 @@ async fn load_track(
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000)
         .clamp(100, 10_000);
+    let crossfade_ms: u32 = header(&request, "x-crossfade-ms")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+        .min(15_000);
     let ctl = state.ctl.lock().map_err(|_| "engine unavailable")?.clone();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<LoadReply, String> {
@@ -180,6 +199,7 @@ async fn load_track(
         let (tx, rx) = mpsc::channel();
         ctl.send(Ctl::Load {
             track: track.clone(),
+            crossfade_ms,
             reply: tx,
         })
         .map_err(|_| "engine stopped")?;
@@ -191,7 +211,7 @@ async fn load_track(
         let app2 = app.clone();
         std::thread::spawn(move || {
             let views: Vec<&[f32]> = track.channels.iter().map(|c| c.as_slice()).collect();
-            let r = analyze_loudness(&views, track.sample_rate as f64);
+            let r = analyze_with_peak(&views, track.sample_rate as f64, Some(scan.true_peak_dbtp));
             let _ = app2.emit(
                 "veliq://analysis",
                 AnalysisEvent {
@@ -216,6 +236,7 @@ async fn load_track(
             bit_depth: d.bit_depth,
             codec: d.codec,
             scan: ScanOut {
+                true_peak_dbtp: finite(scan.true_peak_dbtp),
                 integrated_lufs: finite(scan.integrated_lufs),
                 sample_peak_dbfs: scan.sample_peak_dbfs,
                 clipped_samples: scan.clipped_samples,
@@ -257,6 +278,19 @@ fn start_telemetry(app: AppHandle, shared: SharedTelemetry) {
                         .iter()
                         .map(|v| (v.clamp(-300.0, 50.0) * 10.0).round() as i16)
                         .collect()
+                }),
+                output_analysis: t.output_analysis.map(|f| {
+                    let n = f.frames as f64;
+                    OutputAnalysisEvent {
+                        sample_rate: f.sample_rate,
+                        frames: f.frames,
+                        weighted_power: f.weighted / n,
+                        left_power: f.left / n,
+                        right_power: f.right / n,
+                        cross_power: f.cross / n,
+                        peak: f.peak,
+                        samples: f.samples[..f.sample_count].to_vec(),
+                    }
                 }),
                 position: t.position,
                 playing: t.playing,
@@ -310,8 +344,10 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 // Give exclusive access back to the system before quitting.
                 if let Some(state) = app.try_state::<AppState>() {
-                    let _ = state.send(Ctl::Shutdown);
-                    std::thread::sleep(Duration::from_millis(150));
+                    let (done, released) = mpsc::channel();
+                    if state.send(Ctl::Shutdown(done)).is_ok() {
+                        let _ = released.recv_timeout(Duration::from_secs(2));
+                    }
                 }
             }
         });

@@ -10,6 +10,7 @@ pub mod fft;
 pub mod limiter;
 pub mod loudness;
 pub mod oversampler;
+pub mod output_analysis;
 pub mod resample;
 pub mod spectrum;
 pub mod tone;
