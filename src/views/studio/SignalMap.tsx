@@ -84,7 +84,7 @@ export function SignalMap() {
     {
       key: 'decode',
       title: 'Decode',
-      lines: ['to 32-bit float', n ? 'native decoder' : t?.resampledOnDecode ? `resampled ${khz(t.contextRate)}` : 'browser decoder'],
+      lines: [n ? 'to 64-bit float' : 'to 32-bit float', n ? 'native decoder' : t?.resampledOnDecode ? `resampled ${khz(t.contextRate)}` : 'browser decoder'],
       state: t?.resampledOnDecode && !n ? 'warn' : t ? 'active' : 'off',
       badge: t?.resampledOnDecode ? 'resampled' : 'PCM',
     },
@@ -334,7 +334,7 @@ export function SignalDetails() {
       const rateMatch = n.deviceRate > 0 && Math.abs(n.deviceRate - n.streamRate) < 0.5;
       checks.push({ label: n.deviceRate > 0 ? `Hardware reports ${khz(n.deviceRate)}` : 'Hardware rate unavailable', ok: rateMatch });
       const bits = t.metadata.bitDepth;
-      const depthMatch = !!bits && bits <= 24 && !!n.deviceBits && n.deviceBits >= bits;
+      const depthMatch = !!bits && bits <= 32 && !!n.deviceBits && n.deviceBits >= bits;
       checks.push({ label: `File depth ${bits ?? 'unknown'} · hardware depth ${n.deviceBits || 'unknown'}`, ok: depthMatch });
     }
   } else {
@@ -358,7 +358,7 @@ export function SignalDetails() {
   const formats = [
     { label: 'File', value: t ? `${khz(t.metadata.sampleRate ?? t.decodedRate)} · ${t.metadata.lossless ? `${t.metadata.bitDepth ?? '?'}-bit` : 'lossy'}` : '—' },
     { label: 'Engine', value: `${khz(engineRate)} · 64-bit float math` },
-    { label: 'Stream', value: `${khz(streamRate)} · 32-bit float` },
+    { label: 'Stream', value: `${khz(streamRate)} · ${n?.streamBits ? `${n.streamBits}-bit ${n.streamFloat ? 'float' : 'integer'}` : '32-bit float'}` },
     { label: 'Hardware', value: n ? `${khz(n.deviceRate)} · ${n.deviceBits ? `${n.deviceBits}-bit ${n.deviceFloat ? 'float' : 'integer'}` : 'format not reported'}` : 'Unavailable from the browser' },
   ];
 
@@ -371,7 +371,7 @@ export function SignalDetails() {
         <p className={`signal-details__verdict${hasPathLimits ? ' is-no' : ' is-yes'}`}>
           {!t ? 'Load a track to inspect its output path.' : hasPathLimits ? 'Review the active path and output limits.' : 'The reported path is consistent with source-rate playback.'}
         </p>
-        <p className="small muted">Device sample identity is unverified. Playback fades affect track boundaries.</p>
+        <p className="small muted">Device sample identity is unverified. Same-rate tracks transition gaplessly; declick ramps apply on play, pause, seek, loop, and unqueued track ends.</p>
         <ul className="signal-details__list">
           {checks.map((c) => (
             <li key={c.label} className={c.ok ? 'is-ok' : 'is-change'}>
@@ -400,7 +400,7 @@ export function SignalDetails() {
 
       <section className="card signal-details__card">
         <header className="card__head">
-          <span className="eyebrow" title="32-bit float can represent 24-bit integer PCM before gain or other processing.">Rate & bit depth, step by step</span>
+          <span className="eyebrow" title={n ? 'The native engine decodes and processes in 64-bit float and writes directly to the device’s native 32-bit integer or 64/32-bit float stream.' : '32-bit float can represent 24-bit integer PCM before gain or other processing.'}>Rate & bit depth, step by step</span>
         </header>
         <table className="table table--compact mono small signal-details__formats">
           <tbody>

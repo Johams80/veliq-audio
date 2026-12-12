@@ -26,13 +26,15 @@ function recordingSink() {
   const meters: Float32Array[] = [];
   let columns = 0;
   let ended = 0;
+  let gapless = 0;
   const sink: TelemetrySink = {
     meter: (f) => meters.push(f.slice()),
     spectrum: () => columns++,
     transport: () => undefined,
     ended: () => ended++,
+    gaplessAdvanced: () => gapless++,
   };
-  return { sink, meters, get columns() { return columns; }, get ended() { return ended; } };
+  return { sink, meters, get columns() { return columns; }, get ended() { return ended; }, get gapless() { return gapless; } };
 }
 
 function render(core: EngineCore, blocks: number, onBlock?: (b: number) => void): Float32Array[] {
@@ -438,5 +440,56 @@ describe('track crossfade', () => {
     expect(paused.crossfading).toBe(false);
     const [L] = render(paused, PRE);
     expect(L[PRE * BLOCK - 1]).toBeCloseTo(0.25, 6);
+  });
+});
+
+describe('gapless queue transitions', () => {
+  const dc = (v: number, n: number) => [new Float32Array(n).fill(v), new Float32Array(n).fill(v)];
+  const declick = Math.round((APP_CONFIG.audio.declickMs / 1000) * SR);
+
+  it('plays pre-queued next track bit-exactly with zero dropout and applies queued normalize gains', () => {
+    const lenA = BLOCK * 8 + 37;
+    const lenB = BLOCK * 45;
+    const { core, rec } = startedCore(dc(0.25, lenA), config({ enabled: false }));
+    render(core, 3); // finish start declick ramp cleanly
+    core.queueNext(dc(-0.5, lenB), { gainDb: -6, rawGainDb: 0 });
+    const [L] = render(core, 40);
+    expect(rec.gapless).toBe(1);
+    expect(rec.ended).toBe(0);
+    const boundaryInL = lenA - 3 * BLOCK;
+    // Last sample of A is untouched 0.25.
+    expect(L[boundaryInL - 1]).toBeCloseTo(0.25, 6);
+    // Immediately the next sample belongs to B (no fade or zero gap), and settles to -6 dB gain.
+    expect(L[boundaryInL]).toBeLessThan(0);
+    expect(L[L.length - 1]).toBeCloseTo(-0.5 * 10 ** (-6 / 20), 4);
+  });
+
+  it('fades cleanly to ended if clearQueued is called inside the end-of-track window', () => {
+    const lenA = BLOCK * 10;
+    const { core, rec } = startedCore(dc(0.4, lenA), config({ enabled: false }));
+    render(core, 5);
+    core.queueNext(dc(0.4, BLOCK * 4));
+    // Advance inside the last declickSamples window while queued.
+    const nearEndBlocks = Math.floor((lenA - Math.floor(declick / 2)) / BLOCK) - 5;
+    render(core, nearEndBlocks);
+    core.clearQueued();
+    render(core, 6);
+    expect(rec.gapless).toBe(0);
+    expect(rec.ended).toBe(1);
+    expect(core.isPlaying).toBe(false);
+  });
+
+  it('cancels an in-flight end fade if queueNext arrives late', () => {
+    const lenA = BLOCK * 10;
+    const { core, rec } = startedCore(dc(0.4, lenA), config({ enabled: false }));
+    // Advance into the final declick window so Pending.End starts.
+    const intoEndBlocks = Math.ceil((lenA - declick + 16) / BLOCK);
+    render(core, intoEndBlocks);
+    core.queueNext(dc(0.4, BLOCK * 8));
+    const [L] = render(core, 6);
+    expect(rec.gapless).toBe(1);
+    expect(rec.ended).toBe(0);
+    expect(core.isPlaying).toBe(true);
+    expect(L[L.length - 1]).toBeCloseTo(0.4, 5);
   });
 });
