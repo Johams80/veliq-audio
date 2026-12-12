@@ -171,9 +171,9 @@ export function detectCapabilities(env: CapabilityEnv): Capability[] {
   add({
     id: 'dsp.trackCrossfade',
     group: 'dsp',
-    label: 'Track crossfade',
+    label: 'Gapless & track crossfade',
     status: env.hasAudioWorklet ? U.REALTIME_JS : U.UNSUPPORTED_ON_PLATFORM,
-    detail: 'Optional (off by default). The outgoing and incoming tracks are mixed at the source with equal-power gains; each keeps its own normalize gain. Off, tracks play untouched end to end.',
+    detail: 'Same-rate tracks pre-queue on the audio thread for sample-exact gapless transitions when crossfade is off, or mix with equal-power gains (keeping each track’s normalize gain) when crossfade is on.',
     detectedBy: 'AudioWorklet engine',
   });
   add({
@@ -411,9 +411,9 @@ function detectNativeCapabilities(env: CapabilityEnv, n: NativeOutputInfo): Capa
   add({
     id: 'dsp.trackCrossfade',
     group: 'dsp',
-    label: 'Track crossfade',
+    label: 'Gapless & track crossfade',
     status: U.REALTIME_NATIVE,
-    detail: 'Optional (off by default), on the native audio thread with equal-power gains. Only between tracks at the same stream rate: a sample-rate change reopens the output (bit-perfect switching), so those tracks change over without overlap.',
+    detail: 'Consecutive tracks at the same engine rate pre-queue in the native audio thread for sample-exact gapless transitions (or equal-power overlap when crossfade is enabled). A sample-rate change reopens the output cleanly for bit-perfect switching.',
     detectedBy: 'native engine',
   });
   add({

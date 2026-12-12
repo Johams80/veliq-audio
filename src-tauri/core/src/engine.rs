@@ -1,7 +1,7 @@
 //! The real-time playback engine (port of src/audio/engine/engineCore.ts).
 //!
 //! Signal flow per sample (deliberately short and clean):
-//!   source (sample-accurate read, start/seek ramp)
+//!   source (64-bit float, sample-accurate read, start/seek ramp, optional gapless pre-queue)
 //!     |- processed: volume -> tone -> parametric EQ -> crossfeed (each skipped when off) -> normalize gain -> true-peak limiter
 //!     '- raw:       volume -> level-match gain -> delay (limiter latency)
 //!   -> A/B crossfade -> output + meters + spectrum
@@ -11,7 +11,7 @@
 //! equal-power gains (cos/sin). The outgoing track keeps its own normalize gain.
 //!
 //! With tone flat, normalize 0 dB, volume 0 dB and nothing over the ceiling,
-//! every output sample equals the source sample (tested bit-exact).
+//! every output sample equals the source sample in full 64-bit float (tested bit-exact).
 //! Nothing here allocates while rendering.
 
 use std::sync::Arc;
@@ -28,16 +28,27 @@ use crate::units::db_to_gain;
 /// [peakL, peakR, meanSqL, meanSqR, absMeanL, absMeanR, limiterGain, frames].
 pub const METER_STRIDE: usize = 8;
 
-/// Decoded PCM, one Vec per channel (mono is played on both sides).
+/// Decoded PCM in 64-bit float, one Vec per channel (mono is played on both sides).
 pub struct Track {
-    pub channels: Vec<Vec<f32>>,
+    pub channels: Vec<Vec<f64>>,
     pub sample_rate: u32,
 }
 
 impl Track {
+    pub fn from_f32(channels: Vec<Vec<f32>>, sample_rate: u32) -> Self {
+        Self {
+            channels: channels
+                .into_iter()
+                .map(|ch| ch.into_iter().map(f64::from).collect())
+                .collect(),
+            sample_rate,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.channels.first().map_or(0, |c| c.len())
     }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -50,6 +61,8 @@ pub trait Sink {
     fn spectrum(&mut self, column: &[f32]);
     fn transport(&mut self, position: usize, playing: bool);
     fn ended(&mut self);
+    /// The queued next track became active seamlessly at the exact boundary of the previous track.
+    fn gapless_advanced(&mut self) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -109,10 +122,11 @@ enum Pending {
 pub struct Engine {
     pub sample_rate: f64,
     source: Option<Arc<Track>>,
-    retired: Option<Arc<Track>>,
+    retired: [Option<Arc<Track>>; 4],
+    queued: Option<Arc<Track>>,
+    queued_gains: Option<(f64, f64)>,
     /// Track crossfade: the outgoing track, its read position, its normalize gain, fade progress.
     fade_source: Option<Arc<Track>>,
-    fade_retired: Option<Arc<Track>>,
     fade_length: usize,
     fade_pos: usize,
     fade_gain: f64,
@@ -147,7 +161,7 @@ pub struct Engine {
     analyzer: Option<SpectrumAnalyzer>,
     hop_fraction: f64,
     meter_frame: [f32; METER_STRIDE],
-    mono: Vec<f32>,
+    mono: Vec<f64>,
     latency_total: usize,
     layout_limiter: bool,
     wanted_limiter: bool,
@@ -179,9 +193,10 @@ impl Engine {
         Engine {
             sample_rate: cfg.sample_rate,
             source: None,
-            retired: None,
+            retired: [None, None, None, None],
+            queued: None,
+            queued_gains: None,
             fade_source: None,
-            fade_retired: None,
             fade_length: 0,
             fade_pos: 0,
             fade_gain: 1.0,
@@ -242,9 +257,24 @@ impl Engine {
         }
     }
 
+    fn retire(&mut self, track: Arc<Track>) {
+        for slot in &mut self.retired {
+            if slot.is_none() {
+                *slot = Some(track);
+                return;
+            }
+        }
+        self.retired[0] = Some(track);
+    }
+
+    fn retired_full(&self) -> bool {
+        self.retired.iter().all(Option::is_some)
+    }
+
     // ---- commands ------------------------------------------------------------
 
     pub fn load(&mut self, track: Arc<Track>) {
+        self.clear_queued();
         // Swapping the buffer under a sounding output is a hard step: ramp down first.
         if self.playing && self.declick > 0 {
             self.pending = Pending::Load {
@@ -258,6 +288,41 @@ impl Engine {
         self.swap_source(track);
     }
 
+    /// Pre-queue `track` for sample-exact gapless transition when the active track ends.
+    pub fn queue_next(&mut self, track: Arc<Track>, gains: Option<(f64, f64)>) {
+        if track.is_empty() {
+            self.clear_queued();
+            return;
+        }
+        if let Some(old) = self.queued.replace(track) {
+            self.retire(old);
+        }
+        self.queued_gains = gains;
+        if matches!(self.pending, Pending::End) {
+            self.pending = Pending::None;
+            if self.playing {
+                self.declick_target = self.declick_samples;
+            }
+        }
+    }
+
+    pub fn set_queued_gains(&mut self, gain_db: f64, raw_gain_db: f64) {
+        if self.queued.is_some() {
+            self.queued_gains = Some((gain_db, raw_gain_db));
+        }
+    }
+
+    pub fn clear_queued(&mut self) {
+        if let Some(old) = self.queued.take() {
+            self.retire(old);
+        }
+        self.queued_gains = None;
+    }
+
+    pub fn has_queued(&self) -> bool {
+        self.queued.is_some()
+    }
+
     /// Start `track` now, crossfading out of the playing one over `samples` (capped by what is left
     /// of it). When nothing is sounding (paused, mid-ramp, looping) this is a plain load + play.
     pub fn crossfade_to(&mut self, track: Arc<Track>, samples: usize) {
@@ -266,11 +331,12 @@ impl Engine {
             && matches!(self.pending, Pending::None)
             && self.declick == self.declick_samples
             && !self.loop_on;
-        if !sounding || n < self.declick_samples * 4 || track.is_empty() || self.fade_retired.is_some() {
+        if !sounding || n < self.declick_samples * 4 || track.is_empty() || self.retired_full() {
             self.load(track);
             self.play();
             return;
         }
+        self.clear_queued();
         self.end_crossfade();
         self.fade_source = self.source.replace(track);
         self.fade_length = self.length;
@@ -291,7 +357,7 @@ impl Engine {
     fn end_crossfade(&mut self) {
         if let Some(old) = self.fade_source.take() {
             // Freed by the host, off the audio thread.
-            self.fade_retired = Some(old);
+            self.retire(old);
         }
         self.fade_length = 0;
         self.fade_pos = 0;
@@ -300,11 +366,12 @@ impl Engine {
     }
 
     fn swap_source(&mut self, track: Arc<Track>) {
+        self.clear_queued();
         self.end_crossfade();
         self.length = track.len();
         if let Some(old) = self.source.replace(track) {
             // Freeing ~80 MB of samples must not happen on the audio thread: the host collects it.
-            self.retired = Some(old);
+            self.retire(old);
         }
         self.pos = 0;
         self.playing = false;
@@ -316,7 +383,12 @@ impl Engine {
 
     /// A track the engine no longer uses, for the host to drop off the audio thread.
     pub fn take_retired(&mut self) -> Option<Arc<Track>> {
-        self.retired.take().or_else(|| self.fade_retired.take())
+        for slot in &mut self.retired {
+            if slot.is_some() {
+                return slot.take();
+            }
+        }
+        None
     }
 
     pub fn play(&mut self) {
@@ -475,6 +547,21 @@ impl Engine {
 
     pub fn render(&mut self, out_l: &mut [f32], out_r: &mut [f32], sink: &mut dyn Sink) {
         let frames = out_l.len().min(out_r.len());
+        self.render_with(frames, sink, |i, l, r| {
+            out_l[i] = l as f32;
+            out_r[i] = r as f32;
+        });
+    }
+
+    pub fn render_f64(&mut self, out_l: &mut [f64], out_r: &mut [f64], sink: &mut dyn Sink) {
+        let frames = out_l.len().min(out_r.len());
+        self.render_with(frames, sink, |i, l, r| {
+            out_l[i] = l;
+            out_r[i] = r;
+        });
+    }
+
+    fn render_with(&mut self, frames: usize, sink: &mut dyn Sink, mut write: impl FnMut(usize, f64, f64)) {
         if self.latency_changed {
             self.latency_changed = false;
             sink.latency(self.latency_total);
@@ -491,6 +578,7 @@ impl Engine {
         for i in 0..frames {
             // --- source with declick ramp
             let (mut l, mut r) = (0.0f64, 0.0f64);
+            let mut pending_swap_gains: Option<(f64, f64)> = None;
             if self.playing {
                 if self.declick < self.declick_target {
                     self.declick += 1;
@@ -502,8 +590,8 @@ impl Engine {
                     if let Some(t) = src.as_deref() {
                         let c0 = &t.channels[0];
                         let c1 = t.channels.get(1).unwrap_or(c0);
-                        l = c0[self.pos] as f64 * g;
-                        r = c1[self.pos] as f64 * g;
+                        l = c0[self.pos] * g;
+                        r = c1[self.pos] * g;
                     }
                     self.pos += 1;
                 }
@@ -520,8 +608,8 @@ impl Engine {
                             let g_out = (t * std::f64::consts::FRAC_PI_2).cos()
                                 * g
                                 * (self.fade_gain / self.gain.max(1e-6));
-                            l += o0[self.fade_pos] as f64 * g_out;
-                            r += o1[self.fade_pos] as f64 * g_out;
+                            l += o0[self.fade_pos] * g_out;
+                            r += o1[self.fade_pos] * g_out;
                         }
                         self.fade_pos += 1;
                     }
@@ -543,16 +631,28 @@ impl Engine {
                     self.declick_target = 0;
                 } else if !self.loop_on
                     && pending_none
+                    && self.queued.is_none()
                     && self.pos + self.declick_samples >= self.length
                 {
                     // Fade the final few ms instead of stepping from the last sample to 0.
                     self.pending = Pending::End;
                     self.declick_target = 0;
                 } else if self.pos >= self.length && !self.loop_on && pending_none {
-                    self.playing = false;
-                    self.declick = 0;
-                    self.declick_target = 0;
-                    sink.ended();
+                    if let Some(next) = self.queued.take() {
+                        pending_swap_gains = self.queued_gains.take();
+                        self.length = next.len();
+                        if let Some(old) = self.source.replace(next) {
+                            self.retire(old);
+                        }
+                        self.pos = 0;
+                        src = self.source.clone();
+                        sink.gapless_advanced();
+                    } else {
+                        self.playing = false;
+                        self.declick = 0;
+                        self.declick_target = 0;
+                        sink.ended();
+                    }
                 }
             }
 
@@ -597,6 +697,10 @@ impl Engine {
             }
             if self.layout_limiter {
                 self.limiter.process_frame(&mut frame);
+            }
+            if let Some((gain_db, raw_gain_db)) = pending_swap_gains {
+                self.set_gain_db(gain_db);
+                self.set_raw_gain_db(raw_gain_db);
             }
 
             // --- A/B crossfade (settled: pass that path through exactly)
@@ -650,19 +754,17 @@ impl Engine {
                 }
             }
 
-            out_l[i] = y_l as f32;
-            out_r[i] = y_r as f32;
+            write(i, y_l, y_r);
 
-            // --- metering (on the f32 values that actually leave the engine)
-            let (fl, fr) = (out_l[i] as f64, out_r[i] as f64);
-            let (a_l, a_r) = (fl.abs(), fr.abs());
+            // --- metering in full 64-bit precision
+            let (a_l, a_r) = (y_l.abs(), y_r.abs());
             peak_l = peak_l.max(a_l);
             peak_r = peak_r.max(a_r);
-            sq_l += fl * fl;
-            sq_r += fr * fr;
+            sq_l += y_l * y_l;
+            sq_r += y_r * y_r;
             abs_l += a_l;
             abs_r += a_r;
-            self.mono[i] = (0.5 * (y_l + y_r)) as f32;
+            self.mono[i] = 0.5 * (y_l + y_r);
         }
 
         let n = frames.max(1) as f64;
@@ -684,7 +786,7 @@ impl Engine {
         if self.visuals_active {
             if let Some(a) = self.analyzer.as_mut() {
                 let mono = &self.mono[..frames];
-                a.push(mono, &mut |col| sink.spectrum(col));
+                a.push_f64(mono, &mut |col| sink.spectrum(col));
             }
         }
         sink.transport(self.pos, self.playing);

@@ -105,3 +105,21 @@ pub fn measure_true_peak(samples: &[f32], factor: usize) -> f64 {
     }
     peak
 }
+
+/// Offline true peak of a 64-bit float buffer (linear).
+pub fn measure_true_peak_f64(samples: &[f64], factor: usize) -> f64 {
+    let mut det = TruePeakDetector::new(factor);
+    let mut peak = 0.0f64;
+    let flush = det.taps_per_phase;
+    for i in 0..samples.len() + flush {
+        let p = det.push(if i < samples.len() {
+            samples[i]
+        } else {
+            0.0
+        });
+        if p > peak {
+            peak = p;
+        }
+    }
+    peak
+}

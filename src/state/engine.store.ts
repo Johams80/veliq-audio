@@ -218,6 +218,24 @@ const EMPTY_STAGING: EngineState['staging'] = {
   limitingDb: 0,
 };
 
+function computeTrackStaging(
+  st: Pick<EngineState, 'normalize' | 'staging' | 'tone' | 'eq' | 'ceilingDbtp' | 'limiterEnabled'>,
+  sourceLufs: number | null,
+  truePeakDbtp: number | null,
+) {
+  return computeGainStaging({
+    mode: st.normalize.mode,
+    sourceLufs,
+    truePeakDbtp,
+    normalize: st.normalize.enabled,
+    targetLufs: st.normalize.targetLufs,
+    ceilingDbtp: st.limiterEnabled ? st.ceilingDbtp : 0,
+    toneBoostDb: Math.max(0, st.tone.bassDb, st.tone.trebleDb) + eqPeakDb(st.eq),
+    levelMatch: st.staging.levelMatch,
+    limiterOn: st.limiterEnabled,
+  });
+}
+
 /** Recent track load times (decode + scan), so a crossfade can start loading early enough. */
 let loadLeadSec = 1.5;
 function noteLoadTime(ms: number): void {
@@ -428,6 +446,7 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       const seq = ++loadSeq;
       const crossfadeSec = opts?.crossfadeSec ?? 0;
       if (crossfadeSec <= 0) crossfadedFrom = null;
+      clearTransitionPlan(true);
       diagnostics.log('track', `open “${item.name}”${crossfadeSec > 0 ? ` (crossfade ${crossfadeSec} s)` : ''}`);
       const engine = getEngine();
       const prev = { analysis: get().analysis, loop: get().loop };
@@ -494,13 +513,17 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       const t = currentSeconds();
       const loop = { ...get().loop, [which]: t };
       if (loop.a !== null && loop.b !== null && loop.b < loop.a) [loop.a, loop.b] = [loop.b, loop.a];
-      if (loop.a !== null && loop.b !== null) loop.enabled = true;
+      if (loop.a !== null && loop.b !== null) {
+        loop.enabled = true;
+        clearTransitionPlan(true);
+      }
       set({ loop });
       pushLoop();
     },
     toggleLoop: () => {
       const { loop } = get();
       if (loop.a === null || loop.b === null) return;
+      if (!loop.enabled) clearTransitionPlan(true);
       set({ loop: { ...loop, enabled: !loop.enabled } });
       pushLoop();
     },
@@ -722,23 +745,24 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       persistSound();
     },
     applyNormalize: () => {
-      const { normalize, staging, tone, ceilingDbtp, limiterEnabled, native } = get();
-      const r = computeGainStaging({
-        mode: normalize.mode,
-        sourceLufs: staging.sourceLufs,
-        truePeakDbtp: native && (native.converted || native.upsampled) ? native.playbackPeakDbtp : staging.truePeakDbtp,
-        normalize: normalize.enabled,
-        targetLufs: normalize.targetLufs,
-        // With the limiter off, full scale is the hard ceiling.
-        ceilingDbtp: limiterEnabled ? ceilingDbtp : 0,
-        // Tone and EQ boosts never lower the gain; they only raise the limiting estimate.
-        toneBoostDb: Math.max(0, tone.bassDb, tone.trebleDb) + eqPeakDb(get().eq),
-        levelMatch: staging.levelMatch,
-        limiterOn: limiterEnabled,
-      });
+      const st = get();
+      const { normalize, staging, native, track } = st;
+      const r = computeTrackStaging(
+        st,
+        staging.sourceLufs,
+        native && (native.converted || native.upsampled) ? native.playbackPeakDbtp : staging.truePeakDbtp,
+      );
       const engine = getEngine();
       engine.setNormalizeGainDb(r.gainDb);
       engine.setRawGainDb(r.rawGainDb);
+      if (preloadedNext?.info && preloadedNext.fromTrackId === track?.id) {
+        const qr = computeTrackStaging(
+          st,
+          preloadedNext.info.scan?.integratedLufs ?? null,
+          preloadedNext.info.scan?.truePeakDbtp ?? null,
+        );
+        engine.setQueuedNormalizeGains?.(qr.gainDb, qr.rawGainDb);
+      }
       set({
         normalize: { ...normalize, gainDb: r.gainDb },
         staging: {
@@ -783,35 +807,105 @@ export function restoreLastTrack(): void {
 
 let loadSeq = 0;
 let crossfadeInFlight = false;
-let crossfadeTimer: ReturnType<typeof setInterval> | null = null;
+let transitionTimer: ReturnType<typeof setInterval> | null = null;
 /** Track id the crossfade was already started from, so it fires once per track. */
 let crossfadedFrom: number | null = null;
+let plannedNext: { fromTrackId: number; itemId: string } | null = null;
+let preloadedNext: { fromTrackId: number; itemId: string; info: LoadedTrackInfo | null } | null = null;
+let preloadInFlightKey: string | null = null;
+
+function clearTransitionPlan(clearEngine = true): void {
+  plannedNext = null;
+  preloadedNext = null;
+  preloadInFlightKey = null;
+  if (clearEngine) getEngine().clearQueued?.();
+}
+
+function pickNextItem(trackId: number, lib: ReturnType<typeof useLibraryStore.getState>): LibraryItem | null {
+  const { byId } = getLibraryIndex(lib.items);
+  if (plannedNext && plannedNext.fromTrackId === trackId) {
+    const existing = byId.get(plannedNext.itemId);
+    if (existing && lib.queue.includes(existing.id)) return existing;
+    plannedNext = null;
+  }
+  const candidate = lib.next({ auto: true });
+  if (!candidate) return null;
+  plannedNext = { fromTrackId: trackId, itemId: candidate.id };
+  return candidate;
+}
 
 /**
- * Track crossfade: when the playing track has the crossfade length left (plus the time the next one
- * takes to load), start the next track overlapping it. Skipped when it can't overlap cleanly: repeat-one,
- * auto-advance off, a loop, or (native) a different sample rate, which needs the output reopened.
+ * Track transitions: when crossfade is on, overlap the incoming track near track end.
+ * When crossfade is off, pre-decode & queue the next same-rate track for sample-exact gapless playback.
  */
-function startCrossfadeWatcher(): void {
-  if (crossfadeTimer) return;
-  crossfadeTimer = setInterval(() => {
+function startTransitionWatcher(): void {
+  if (transitionTimer) return;
+  transitionTimer = setInterval(() => {
     const st = useEngineStore.getState();
     const lib = useLibraryStore.getState();
     const track = st.track;
-    if (crossfadeInFlight || !track || st.status !== 'playing' || lib.crossfadeSec <= 0) return;
-    if (crossfadedFrom === track.id || !lib.autoAdvance || lib.repeat === 'one' || st.loop.enabled) return;
-    const fade = Math.min(lib.crossfadeSec, track.durationSec / 3);
+    if (!track || st.status !== 'playing' || st.loop.enabled) return;
+    if (!lib.autoAdvance && lib.repeat !== 'one') {
+      if (preloadedNext || preloadInFlightKey) clearTransitionPlan(true);
+      return;
+    }
+
     const remaining = track.durationSec - currentSeconds();
-    if (fade < 0.5 || remaining > fade + loadLeadSec || remaining <= 0.3) return;
-    crossfadedFrom = track.id;
-    const next = lib.next({ auto: true });
-    if (!next || next.id === lib.currentId) return;
-    // Native output switches the device rate per track (bit-perfect); different rates can't overlap.
-    if (getEngine().kind === 'tauri-native' && next.summary?.sampleRate !== track.metadata.sampleRate) return;
-    crossfadeInFlight = true;
-    void st.loadItem(next, { crossfadeSec: fade }).finally(() => {
-      crossfadeInFlight = false;
-    });
+    if (lib.crossfadeSec > 0) {
+      if (preloadedNext || preloadInFlightKey) clearTransitionPlan(true);
+      if (crossfadeInFlight || crossfadedFrom === track.id || lib.repeat === 'one') return;
+      const fade = Math.min(lib.crossfadeSec, track.durationSec / 3);
+      if (fade < 0.5 || remaining > fade + loadLeadSec || remaining <= 0.3) return;
+      const next = pickNextItem(track.id, lib);
+      if (!next || next.id === lib.currentId) return;
+      // Native output switches the device rate per track (bit-perfect); different rates can't overlap.
+      if (getEngine().kind === 'tauri-native' && next.summary?.sampleRate !== track.metadata.sampleRate) return;
+      crossfadedFrom = track.id;
+      plannedNext = null;
+      crossfadeInFlight = true;
+      void st.loadItem(next, { crossfadeSec: fade }).finally(() => {
+        crossfadeInFlight = false;
+      });
+      return;
+    }
+
+    const engine = getEngine();
+    if (!engine.preloadNext) return;
+    const leadSec = Math.max(5, loadLeadSec * 3);
+    if (remaining > leadSec || remaining <= 0.05) return;
+    if (preloadedNext && preloadedNext.fromTrackId === track.id) return;
+    const next = pickNextItem(track.id, lib);
+    if (!next) return;
+    const key = `${track.id}:${next.id}`;
+    if (preloadInFlightKey === key) return;
+    preloadInFlightKey = key;
+    const startedAt = Date.now();
+    void engine
+      .preloadNext(next.file)
+      .then((info) => {
+        if (preloadInFlightKey !== key) {
+          if (info) engine.clearQueued?.();
+          return;
+        }
+        preloadInFlightKey = null;
+        const cur = useEngineStore.getState();
+        if (cur.track?.id !== track.id) {
+          if (info) engine.clearQueued?.();
+          return;
+        }
+        if (info) noteLoadTime(Date.now() - startedAt);
+        preloadedNext = { fromTrackId: track.id, itemId: next.id, info };
+        if (info) {
+          const qr = computeTrackStaging(cur, info.scan?.integratedLufs ?? null, info.scan?.truePeakDbtp ?? null);
+          engine.setQueuedNormalizeGains?.(qr.gainDb, qr.rawGainDb);
+        }
+      })
+      .catch(() => {
+        if (preloadInFlightKey === key) preloadInFlightKey = null;
+        if (useEngineStore.getState().track?.id === track.id) {
+          preloadedNext = { fromTrackId: track.id, itemId: next.id, info: null };
+        }
+      });
   }, 200);
 }
 
@@ -836,6 +930,12 @@ export function wireEngineEvents(): void {
     // Control Center), ignoring the echo of VELIQ's own changes.
     if (info?.deviceName) deviceSwitch(info.deviceName);
     const st = useEngineStore.getState();
+    if (prev?.deviceName !== info?.deviceName || prev?.streamRate !== info?.streamRate || prev?.upsampleFactor !== info?.upsampleFactor) {
+      if (preloadedNext || preloadInFlightKey) {
+        preloadedNext = null;
+        preloadInFlightKey = null;
+      }
+    }
     if (st.track && st.status !== 'loading' && (prev?.streamRate !== info?.streamRate || prev?.playbackPeakDbtp !== info?.playbackPeakDbtp)) {
       st.applyNormalize();
     }
@@ -848,15 +948,69 @@ export function wireEngineEvents(): void {
     useEngineStore.getState().refreshCapabilities();
   });
 
-  startCrossfadeWatcher();
+  useLibraryStore.subscribe((cur, prev) => {
+    if (
+      cur.queue !== prev.queue ||
+      cur.repeat !== prev.repeat ||
+      cur.shuffle !== prev.shuffle ||
+      cur.autoAdvance !== prev.autoAdvance ||
+      cur.crossfadeSec !== prev.crossfadeSec
+    ) {
+      clearTransitionPlan(true);
+    }
+  });
+
+  startTransitionWatcher();
 
   getEngine().on({
+    gaplessAdvanced: ({ track }) => {
+      const st = useEngineStore.getState();
+      if (st.status === 'loading') return;
+      const lib = useLibraryStore.getState();
+      const prevId = st.track?.id;
+      const targetItemId =
+        (preloadedNext && (!prevId || preloadedNext.fromTrackId === prevId) ? preloadedNext.itemId : null) ??
+        (plannedNext && (!prevId || plannedNext.fromTrackId === prevId) ? plannedNext.itemId : null);
+      clearTransitionPlan(false);
+      crossfadedFrom = null;
+      if (targetItemId) {
+        const target = getLibraryIndex(lib.items).byId.get(targetItemId);
+        if (target) lib.setCurrent(target.id);
+      }
+      const scan = track.scan;
+      useEngineStore.setState({
+        track,
+        status: 'playing',
+        error: null,
+        analysis: null,
+        loop: { a: null, b: null, enabled: false },
+        signalPath: getEngine().signalPath(),
+        staging: {
+          ...st.staging,
+          truePeakDbtp: scan?.truePeakDbtp ?? null,
+          sourceLufs: scan ? scan.integratedLufs : null,
+          samplePeakDbfs: scan ? scan.samplePeakDbfs : null,
+          clippedSamples: scan?.clippedSamples ?? 0,
+          clipEvents: scan?.clipEvents ?? 0,
+        },
+      });
+      useEngineStore.getState().applyNormalize();
+    },
     ended: () => {
       // The crossfade already loading the next track starts it (as a plain start, now that nothing sounds).
       if (crossfadeInFlight) return;
       const lib = useLibraryStore.getState();
-      const next = lib.autoAdvance || lib.repeat === 'one' ? lib.next({ auto: true }) : null;
-      if (next) void useEngineStore.getState().playItem(next);
+      const st = useEngineStore.getState();
+      let next: LibraryItem | null = null;
+      if (lib.autoAdvance || lib.repeat === 'one') {
+        if (plannedNext && plannedNext.fromTrackId === st.track?.id) {
+          const candidate = getLibraryIndex(lib.items).byId.get(plannedNext.itemId);
+          if (candidate && lib.queue.includes(candidate.id)) next = candidate;
+        }
+        if (!next) next = lib.next({ auto: true });
+      }
+      clearTransitionPlan(false);
+      if (next) void st.playItem(next);
       else useEngineStore.setState({ status: 'paused' });
     },
     analysis: (analysis) => {

@@ -19,7 +19,7 @@ import { sniffMetadata } from '../io/decode';
 import { diagnostics } from '../diagnostics/diagnostics';
 import { invoke, isTauri, listen, setNativeOutput, type NativeOutputInfo } from '../../platform/tauri';
 import { loadPersisted, savePersisted } from '../../state/persist';
-import type { AudioEngineAdapter, EngineEvents, LoadedTrackInfo, LoadOptions, SignalPath, TelemetrySource } from './AudioEngineAdapter';
+import type { AnalysisResult, AudioEngineAdapter, EngineEvents, LoadedTrackInfo, LoadOptions, SignalPath, TelemetrySource } from './AudioEngineAdapter';
 import { buildLatency } from './latency';
 import type { AbMode, LatencyBreakdown } from './protocol';
 
@@ -41,6 +41,11 @@ interface LoadReply {
   output: NativeOutputInfo;
 }
 
+interface PreloadReply {
+  queued: boolean;
+  track: LoadReply | null;
+}
+
 interface TelemetryEvent {
   meter: number[];
   spectrum: number[] | null;
@@ -48,6 +53,7 @@ interface TelemetryEvent {
   position: number;
   playing: boolean;
   ended: number;
+  gaplessAdvanced: number;
   latencySamples: number | null;
   overruns: number;
   worstCallbackRatio: number;
@@ -67,6 +73,8 @@ interface AnalysisEvent {
 type EngineCmd =
   | { type: 'play' }
   | { type: 'pause' }
+  | { type: 'clearNext' }
+  | { type: 'queuedGain'; gainDb: number; rawGainDb: number }
   | { type: 'seek'; sample: number }
   | { type: 'loop'; a: number; b: number; enabled: boolean }
   | { type: 'ab'; mode: AbMode }
@@ -128,6 +136,8 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
   private playing = false;
   private seq = 0;
   private current: { id: number; peaks: WaveformPeaks; sourceRate: number } | null = null;
+  private preloadSeq = 0;
+  private queued: { info: LoadedTrackInfo; peaks: WaveformPeaks; analysis: AnalysisResult | null } | null = null;
   private artworkUrl: string | null = null;
   private limiterOn: boolean = APP_CONFIG.audio.limiter.defaultEnabled;
   private latencySamples: number | null = null;
@@ -230,6 +240,18 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
       this.emit('latency');
     }
     if (t.overruns > 0 || t.worstCallbackRatio > 0) diagnostics.onNative(t.overruns, t.worstCallbackRatio);
+    for (let i = 0; i < (t.gaplessAdvanced ?? 0); i++) {
+      const q = this.queued;
+      this.queued = null;
+      if (q) {
+        if (this.artworkUrl) URL.revokeObjectURL(this.artworkUrl);
+        this.artworkUrl = q.info.artworkUrl;
+        this.current = { id: q.info.id, sourceRate: q.info.decodedRate, peaks: q.peaks };
+        diagnostics.log('track', `gapless → #${q.info.id} (${q.info.fileName})`);
+        this.emit('gaplessAdvanced', { track: q.info });
+        if (q.analysis) this.emit('analysis', q.analysis);
+      }
+    }
     for (let i = 0; i < t.ended; i++) {
       diagnostics.log('track', 'ended');
       this.emit('ended');
@@ -237,20 +259,20 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
   }
 
   private onAnalysis(a: AnalysisEvent): void {
-    if (!this.current || a.trackId !== this.current.id) return;
-    this.emit('analysis', {
-      trackId: a.trackId,
-      loudness: {
-        integratedLufs: a.integratedLufs ?? -Infinity,
-        loudnessRangeLu: a.loudnessRangeLu,
-        samplePeakDbfs: a.samplePeakDbfs,
-        truePeakDbtp: a.truePeakDbtp,
-        rmsDbfs: a.rmsDbfs,
-        crestFactorDb: a.crestFactorDb,
-        durationSec: a.durationSec,
-      },
-      peaks: this.current.peaks,
-    });
+    const loudness = {
+      integratedLufs: a.integratedLufs ?? -Infinity,
+      loudnessRangeLu: a.loudnessRangeLu,
+      samplePeakDbfs: a.samplePeakDbfs,
+      truePeakDbtp: a.truePeakDbtp,
+      rmsDbfs: a.rmsDbfs,
+      crestFactorDb: a.crestFactorDb,
+      durationSec: a.durationSec,
+    };
+    if (this.current && a.trackId === this.current.id) {
+      this.emit('analysis', { trackId: a.trackId, loudness, peaks: this.current.peaks });
+    } else if (this.queued && a.trackId === this.queued.info.id) {
+      this.queued.analysis = { trackId: a.trackId, loudness, peaks: this.queued.peaks };
+    }
   }
 
   private syncVisibility(): void {
@@ -262,6 +284,9 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
 
   async load(file: File, opts: LoadOptions = {}): Promise<LoadedTrackInfo> {
     const seq = ++this.loadSeq;
+    this.preloadSeq++;
+    if (this.queued?.info.artworkUrl) URL.revokeObjectURL(this.queued.info.artworkUrl);
+    this.queued = null;
     await this.ready;
     if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     const meta = await sniffMetadata(file);
@@ -311,6 +336,75 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
       sourceChannels: r.channels,
       scan,
     };
+  }
+
+  async preloadNext(file: File): Promise<LoadedTrackInfo | null> {
+    const pSeq = ++this.preloadSeq;
+    const lSeq = this.loadSeq;
+    await this.ready;
+    if (pSeq !== this.preloadSeq || lSeq !== this.loadSeq) return null;
+    const meta = await sniffMetadata(file);
+    if (pSeq !== this.preloadSeq || lSeq !== this.loadSeq) return null;
+    if (/opus/i.test(meta.codec)) return null;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (pSeq !== this.preloadSeq || lSeq !== this.loadSeq) return null;
+    const id = ++this.seq;
+    const ext = file.name.includes('.') ? (file.name.split('.').pop() ?? '') : '';
+    diagnostics.log('track', `preload #${id} (native decode)`);
+    const reply = await invoke<PreloadReply>('preload_track', bytes, {
+      headers: {
+        'x-track-id': String(id),
+        'x-ext': ext,
+        'x-buckets': String(WAVEFORM_BUCKETS),
+      },
+    });
+    if (pSeq !== this.preloadSeq || lSeq !== this.loadSeq) {
+      if (reply.queued) void this.cmd({ type: 'clearNext' });
+      return null;
+    }
+    if (!reply.queued || !reply.track) return null;
+    const r = reply.track;
+    this.setInfo(r.output);
+    if (this.queued?.info.artworkUrl) URL.revokeObjectURL(this.queued.info.artworkUrl);
+    const { picture, ...metadata } = meta;
+    const artworkUrl = picture ? URL.createObjectURL(new Blob([picture.data as BlobPart], { type: picture.mime })) : null;
+    const scan: QuickScan = {
+      truePeakDbtp: r.scan.truePeakDbtp ?? -Infinity,
+      integratedLufs: r.scan.integratedLufs ?? -Infinity,
+      samplePeakDbfs: r.scan.samplePeakDbfs,
+      clippedSamples: r.scan.clippedSamples,
+      clipEvents: r.scan.clipEvents,
+      durationSec: r.scan.durationSec,
+    };
+    const peaks: WaveformPeaks = { buckets: r.waveformBuckets, channels: r.waveform.map((w) => Float32Array.from(w)) };
+    const info: LoadedTrackInfo = {
+      id,
+      fileName: file.name,
+      fileSize: file.size,
+      metadata: { ...metadata, sampleRate: metadata.sampleRate ?? r.sampleRate, bitDepth: metadata.bitDepth ?? r.bitDepth ?? undefined },
+      artworkUrl,
+      decodedRate: r.sampleRate,
+      contextRate: r.output.streamRate,
+      resampledOnDecode: false,
+      durationSec: r.durationSec,
+      frames: r.frames,
+      sourceChannels: r.channels,
+      scan,
+    };
+    this.queued = { info, peaks, analysis: null };
+    return info;
+  }
+
+  setQueuedNormalizeGains(gainDb: number, rawGainDb: number): void {
+    if (!this.queued) return;
+    void this.cmd({ type: 'queuedGain', gainDb, rawGainDb });
+  }
+
+  clearQueued(): void {
+    this.preloadSeq++;
+    if (this.queued?.info.artworkUrl) URL.revokeObjectURL(this.queued.info.artworkUrl);
+    this.queued = null;
+    void this.cmd({ type: 'clearNext' });
   }
 
   async play(): Promise<void> {
@@ -487,5 +581,6 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     this.unlisten.forEach((u) => u());
     this.unlisten = [];
     if (this.artworkUrl) URL.revokeObjectURL(this.artworkUrl);
+    if (this.queued?.info.artworkUrl) URL.revokeObjectURL(this.queued.info.artworkUrl);
   }
 }

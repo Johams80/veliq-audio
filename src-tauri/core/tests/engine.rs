@@ -8,6 +8,7 @@ const B: usize = 128;
 #[derive(Default)]
 struct Rec {
     ended: usize,
+    gapless: usize,
     latencies: Vec<usize>,
     columns: usize,
     min_gain: f32,
@@ -28,6 +29,9 @@ impl Sink for Rec {
     fn ended(&mut self) {
         self.ended += 1;
     }
+    fn gapless_advanced(&mut self) {
+        self.gapless += 1;
+    }
 }
 
 fn cfg() -> EngineConfig {
@@ -37,6 +41,10 @@ fn cfg() -> EngineConfig {
 }
 
 fn track(l: Vec<f32>, r: Vec<f32>) -> Arc<Track> {
+    Arc::new(Track::from_f32(vec![l, r], SR as u32))
+}
+
+fn track_f64(l: Vec<f64>, r: Vec<f64>) -> Arc<Track> {
     Arc::new(Track { channels: vec![l, r], sample_rate: SR as u32 })
 }
 
@@ -46,6 +54,17 @@ fn render(e: &mut Engine, rec: &mut Rec, blocks: usize, mut each: impl FnMut(usi
     for b in 0..blocks {
         each(b, e);
         e.render(&mut bl, &mut br, rec);
+        ol.extend_from_slice(&bl);
+        or.extend_from_slice(&br);
+    }
+    (ol, or)
+}
+
+fn render_f64(e: &mut Engine, rec: &mut Rec, blocks: usize) -> (Vec<f64>, Vec<f64>) {
+    let (mut ol, mut or) = (Vec::new(), Vec::new());
+    let (mut bl, mut br) = ([0f64; B], [0f64; B]);
+    for _ in 0..blocks {
+        e.render_f64(&mut bl, &mut br, rec);
         ol.extend_from_slice(&bl);
         or.extend_from_slice(&br);
     }
@@ -77,6 +96,37 @@ fn bit_exact_at_unity_settings_with_limiter_on() {
     for i in from..l.len() - lat {
         assert_eq!(l[i + lat], x[i], "L sample {i}");
         assert_eq!(r[i + lat], x[i], "R sample {i}");
+    }
+}
+
+#[test]
+fn render_f64_preserves_full_32bit_integer_precision_with_limiter_on() {
+    // 2^-29 is finer than f32's 24-bit mantissa when added to 0.25: must survive Raw & Limiter paths.
+    let fine = 1.0f64 / ((1u64 << 29) as f64);
+    let x: Vec<f64> = (0..4096)
+        .map(|i| 0.25 + if i % 2 == 0 { fine } else { -fine })
+        .collect();
+    let mut e = Engine::new(cfg());
+    e.load(track_f64(x.clone(), x.clone()));
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    let (l, r) = render_f64(&mut e, &mut rec, 24);
+    let lat = e.latency_samples();
+    assert!(lat > 0);
+    let from = (0.004 * SR).round() as usize + 2;
+    for i in from..l.len() - lat {
+        assert_eq!(l[i + lat].to_bits(), x[i].to_bits(), "L f64 sample {i}");
+        assert_eq!(r[i + lat].to_bits(), x[i].to_bits(), "R f64 sample {i}");
+    }
+    e.set_ab(AbMode::Raw);
+    e.snap();
+    let (rl, rr) = render_f64(&mut e, &mut rec, 6);
+    for i in 0..rl.len() - lat {
+        let src = x[24 * B + i];
+        assert_ne!(src as f32 as f64, src, "test signal must exceed f32 precision");
+        assert_eq!(rl[i + lat].to_bits(), src.to_bits(), "Raw L sample {i}");
+        assert_eq!(rr[i + lat].to_bits(), src.to_bits(), "Raw R sample {i}");
     }
 }
 
@@ -130,6 +180,38 @@ fn track_end_fades_out_and_reports_ended_once() {
     let declick = (0.004 * SR).round() as f32;
     let max_step = l.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0f32, f32::max);
     assert!(max_step < 0.5 / declick * 1.5, "step {max_step}");
+}
+
+#[test]
+fn gapless_advance_is_bit_exact_with_zero_dropout() {
+    let len_a = B * 12 + 37; // non-block-aligned boundary
+    let len_b = B * 12;
+    let a = vec![0.25f64; len_a];
+    let b = vec![-0.25f64; len_b];
+    let mut c = cfg();
+    c.limiter_enabled = false;
+    let mut e = Engine::new(c);
+    e.load(track_f64(a.clone(), a));
+    e.queue_next(track_f64(b.clone(), b), None);
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    let (l, _) = render_f64(&mut e, &mut rec, 20);
+    assert_eq!(rec.gapless, 1);
+    assert_eq!(rec.ended, 0);
+    assert!(e.is_playing());
+    assert!(!e.has_queued());
+    assert!(e.take_retired().is_some(), "outgoing track retired for off-thread drop");
+
+    let start = (0.004 * SR).round() as usize + 2;
+    for i in start..len_a {
+        assert_eq!(l[i], 0.25, "track A altered at sample {i}");
+    }
+    // Sample len_a is the very first sample of track B: exact continuity, zero dip.
+    assert_eq!(l[len_a], -0.25, "gap or ramp at boundary");
+    for i in len_a..len_a + 200 {
+        assert_eq!(l[i], -0.25, "track B sample {i}");
+    }
 }
 
 #[test]
@@ -247,7 +329,6 @@ fn spectrum_columns_flow_when_visuals_are_on_and_stop_when_off() {
     render(&mut e, &mut rec, 100, |_, _| {});
     assert_eq!(rec.columns, on);
 }
-
 
 #[test]
 fn track_crossfade_is_equal_power_and_keeps_the_outgoing_gain() {

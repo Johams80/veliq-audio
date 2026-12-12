@@ -22,6 +22,7 @@ pub struct Shared {
     pub position: usize,
     pub playing: bool,
     pub ended: u32,
+    pub gapless_advanced: u32,
     pub latency: Option<usize>,
     /// Callbacks that took longer than their buffer's real time (would be heard as a dropout).
     pub overruns: u32,
@@ -43,6 +44,7 @@ impl Default for Shared {
             position: 0,
             playing: false,
             ended: 0,
+            gapless_advanced: 0,
             latency: None,
             overruns: 0,
             worst_callback_ratio: 0.0,
@@ -70,6 +72,7 @@ impl Shared {
         self.position = position;
         self.playing = playing;
         self.ended = 0;
+        self.gapless_advanced = 0;
         self.latency = None;
         self.overruns = 0;
         self.worst_callback_ratio = 0.0;
@@ -130,6 +133,7 @@ impl CallbackSink {
             s.position = l.position;
             s.playing = l.playing;
             s.ended += l.ended;
+            s.gapless_advanced += l.gapless_advanced;
             if l.latency.is_some() {
                 s.latency = l.latency;
             }
@@ -143,6 +147,7 @@ impl CallbackSink {
             l.min_gain = 1.0;
             l.column_fresh = false;
             l.ended = 0;
+            l.gapless_advanced = 0;
             l.latency = None;
             l.overruns = 0;
             l.worst_callback_ratio = 0.0;
@@ -184,5 +189,9 @@ impl Sink for CallbackSink {
 
     fn ended(&mut self) {
         self.local.ended += 1;
+    }
+
+    fn gapless_advanced(&mut self) {
+        self.local.gapless_advanced += 1;
     }
 }

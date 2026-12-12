@@ -2,8 +2,8 @@
 
 pub struct DelayLine {
     d: usize,
-    /// f32 storage, exactly like the TypeScript engine's Float32Array line.
-    buf: Vec<f32>,
+    /// Full 64-bit float storage so >24-bit and 32-bit integer sources stay bit-exact on Raw/Bypass.
+    buf: Vec<f64>,
     pos: usize,
 }
 
@@ -12,7 +12,7 @@ impl DelayLine {
     pub fn new(delay: usize, capacity: usize) -> Self {
         DelayLine {
             d: delay,
-            buf: vec![0.0f32; capacity.max(delay).max(1)],
+            buf: vec![0.0f64; capacity.max(delay).max(1)],
             pos: 0,
         }
     }
@@ -33,8 +33,8 @@ impl DelayLine {
         if self.d == 0 {
             return x;
         }
-        let y = self.buf[self.pos] as f64;
-        self.buf[self.pos] = x as f32;
+        let y = self.buf[self.pos];
+        self.buf[self.pos] = x;
         self.pos = if self.pos + 1 == self.d {
             0
         } else {

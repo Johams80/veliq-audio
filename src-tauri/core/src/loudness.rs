@@ -1,7 +1,7 @@
 //! ITU-R BS.1770-4 loudness (integrated, gated), EBU Tech 3342 loudness range,
 //! sample/true peak, RMS, crest factor, and the fast pre-playback scan.
 
-use crate::oversampler::measure_true_peak;
+use crate::oversampler::measure_true_peak_f64;
 use crate::units::{gain_to_db, power_to_db};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -86,12 +86,12 @@ fn channel_weight(i: usize, channels: usize) -> f64 {
     }
 }
 
-fn weighted(channels_in: &[&[f32]], fs: f64) -> Vec<Vec<f64>> {
+fn weighted_f64(channels_in: &[&[f64]], fs: f64) -> Vec<Vec<f64>> {
     let (shelf, hp) = k_weighting(fs);
     channels_in
         .iter()
         .map(|ch| {
-            let mut x: Vec<f64> = ch.iter().map(|&v| v as f64).collect();
+            let mut x = ch.to_vec();
             filter_in_place(&mut x, shelf);
             filter_in_place(&mut x, hp);
             x
@@ -154,14 +154,31 @@ fn gated_mean_power(powers: &[f64], relative_gate_lu: f64) -> f64 {
     }
 }
 
+fn to_f64_channels(channels_in: &[&[f32]]) -> Vec<Vec<f64>> {
+    channels_in
+        .iter()
+        .map(|ch| ch.iter().map(|&v| f64::from(v)).collect())
+        .collect()
+}
+
 pub fn analyze_loudness(channels_in: &[&[f32]], fs: f64) -> LoudnessReport {
     analyze_with_peak(channels_in, fs, None)
 }
 
 pub fn analyze_with_peak(channels_in: &[&[f32]], fs: f64, measured_peak: Option<f64>) -> LoudnessReport {
+    let owned = to_f64_channels(channels_in);
+    let refs: Vec<&[f64]> = owned.iter().map(Vec::as_slice).collect();
+    analyze_with_peak_f64(&refs, fs, measured_peak)
+}
+
+pub fn analyze_loudness_f64(channels_in: &[&[f64]], fs: f64) -> LoudnessReport {
+    analyze_with_peak_f64(channels_in, fs, None)
+}
+
+pub fn analyze_with_peak_f64(channels_in: &[&[f64]], fs: f64, measured_peak: Option<f64>) -> LoudnessReport {
     let channels = channels_in.len();
     let length = channels_in.first().map_or(0, |c| c.len());
-    let w = weighted(channels_in, fs);
+    let w = weighted_f64(channels_in, fs);
     let gated = gated_mean_power(&block_powers(&w, fs, 0.4, 0.75), -10.0);
     let integrated_lufs = if gated > 0.0 {
         lufs(gated)
@@ -191,14 +208,14 @@ pub fn analyze_with_peak(channels_in: &[&[f32]], fs: f64, measured_peak: Option<
     let (mut sample_peak, mut true_peak, mut sum_sq) = (0.0f64, 0.0f64, 0.0f64);
     for ch in channels_in {
         for &v in ch.iter() {
-            let a = (v as f64).abs();
+            let a = v.abs();
             if a > sample_peak {
                 sample_peak = a;
             }
-            sum_sq += v as f64 * v as f64;
+            sum_sq += v * v;
         }
         if measured_peak.is_none() {
-            true_peak = true_peak.max(measure_true_peak(ch, 4));
+            true_peak = true_peak.max(measure_true_peak_f64(ch, 4));
         }
     }
     let rms_dbfs = power_to_db(sum_sq / (length * channels).max(1) as f64);
@@ -216,17 +233,24 @@ pub fn analyze_with_peak(channels_in: &[&[f32]], fs: f64, measured_peak: Option<
 
 /// Fast pre-playback scan: integrated loudness, sample peak, hard-clip runs.
 pub fn quick_scan(channels_in: &[&[f32]], fs: f64) -> QuickScan {
+    let owned = to_f64_channels(channels_in);
+    let refs: Vec<&[f64]> = owned.iter().map(Vec::as_slice).collect();
+    quick_scan_f64(&refs, fs)
+}
+
+/// Fast pre-playback scan on 64-bit float PCM.
+pub fn quick_scan_f64(channels_in: &[&[f64]], fs: f64) -> QuickScan {
     let length = channels_in.first().map_or(0, |c| c.len());
-    let w = weighted(channels_in, fs);
+    let w = weighted_f64(channels_in, fs);
     let gated = gated_mean_power(&block_powers(&w, fs, 0.4, 0.75), -10.0);
     let (mut peak, mut clipped, mut events) = (0.0f64, 0u64, 0u64);
     let mut true_peak = 0.0f64;
     const FULL: f64 = 0.9999;
     for ch in channels_in {
-        true_peak = true_peak.max(measure_true_peak(ch, 4));
+        true_peak = true_peak.max(measure_true_peak_f64(ch, 4));
         let mut run = 0u64;
         for &v in ch.iter() {
-            let a = (v as f64).abs();
+            let a = v.abs();
             if a > peak {
                 peak = a;
             }
@@ -261,6 +285,13 @@ pub fn quick_scan(channels_in: &[&[f32]], fs: f64) -> QuickScan {
 
 /// Min/max overview per channel in `buckets` columns: [min0, max0, min1, max1, ...].
 pub fn waveform_peaks(channels: &[&[f32]], buckets: usize) -> Vec<Vec<f32>> {
+    let owned = to_f64_channels(channels);
+    let refs: Vec<&[f64]> = owned.iter().map(Vec::as_slice).collect();
+    waveform_peaks_f64(&refs, buckets)
+}
+
+/// Min/max overview per 64-bit float channel in `buckets` columns: [min0, max0, min1, max1, ...].
+pub fn waveform_peaks_f64(channels: &[&[f64]], buckets: usize) -> Vec<Vec<f32>> {
     channels
         .iter()
         .map(|ch| {
@@ -271,13 +302,13 @@ pub fn waveform_peaks(channels: &[&[f32]], buckets: usize) -> Vec<Vec<f32>> {
                 let e = (((b + 1) as f64 * per).floor() as usize)
                     .max(s + 1)
                     .min(ch.len());
-                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
                 for &v in &ch[s.min(ch.len())..e] {
                     lo = lo.min(v);
                     hi = hi.max(v);
                 }
-                out[2 * b] = if lo.is_finite() { lo } else { 0.0 };
-                out[2 * b + 1] = if hi.is_finite() { hi } else { 0.0 };
+                out[2 * b] = if lo.is_finite() { lo as f32 } else { 0.0 };
+                out[2 * b + 1] = if hi.is_finite() { hi as f32 } else { 0.0 };
             }
             out
         })

@@ -1,4 +1,4 @@
-//! File bytes -> deinterleaved f32 PCM (symphonia: MP3, AAC/M4A, ALAC, FLAC, WAV/AIFF, Ogg Vorbis).
+//! File bytes -> deinterleaved 64-bit float PCM (symphonia: MP3, AAC/M4A, ALAC, FLAC, WAV/AIFF, Ogg Vorbis).
 //! Gapless trimming is on, so encoder delay/padding never reaches the output.
 
 use symphonia::core::audio::SampleBuffer;
@@ -10,7 +10,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 pub struct Decoded {
-    pub channels: Vec<Vec<f32>>,
+    pub channels: Vec<Vec<f64>>,
     pub sample_rate: u32,
     /// Channels in the file (VELIQ plays the first two; mono is sent to both sides).
     pub source_channels: usize,
@@ -51,9 +51,9 @@ pub fn decode(bytes: Vec<u8>, extension: Option<&str>) -> Result<Decoded, String
         .map_err(|e| format!("no decoder for {codec}: {e}"))?;
 
     let reserve = params.n_frames.unwrap_or(0) as usize;
-    let mut channels: Vec<Vec<f32>> = Vec::new();
+    let mut channels: Vec<Vec<f64>> = Vec::new();
     let mut source_channels = 0usize;
-    let mut sbuf: Option<SampleBuffer<f32>> = None;
+    let mut sbuf: Option<SampleBuffer<f64>> = None;
     let mut sbuf_frames = 0usize;
 
     loop {
@@ -85,7 +85,7 @@ pub fn decode(bytes: Vec<u8>, extension: Option<&str>) -> Result<Decoded, String
         }
         let cap = audio.capacity();
         if sbuf.is_none() || cap > sbuf_frames {
-            sbuf = Some(SampleBuffer::<f32>::new(cap as u64, spec));
+            sbuf = Some(SampleBuffer::<f64>::new(cap as u64, spec));
             sbuf_frames = cap;
         }
         let buf = sbuf.as_mut().expect("sample buffer");
@@ -130,7 +130,7 @@ mod tests {
         aiff.extend([0x40, 0, 0xc0, 0]);
         let track = decode(aiff, Some("aiff")).expect("AIFF decode");
         assert_eq!(track.sample_rate, 44_100);
-        assert_eq!(track.channels, vec![vec![0.5], vec![-0.5]]);
+        assert_eq!(track.channels, vec![vec![0.5f64], vec![-0.5f64]]);
     }
 
     #[test]

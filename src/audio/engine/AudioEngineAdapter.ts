@@ -55,8 +55,13 @@ export interface TelemetrySource {
   isPlaying(): boolean;
 }
 
+export interface GaplessAdvanceEvent {
+  track: LoadedTrackInfo;
+}
+
 export interface EngineEvents {
   ended(): void;
+  gaplessAdvanced(ev: GaplessAdvanceEvent): void;
   analysis(result: AnalysisResult): void;
   /** Late quick scan (only when it missed the pre-playback timeout). */
   scan(result: { trackId: number; scan: QuickScan }): void;
@@ -76,6 +81,12 @@ export interface LoadOptions {
 export interface AudioEngineAdapter {
   readonly kind: 'web-audio' | 'tauri-native';
   load(file: File, opts?: LoadOptions): Promise<LoadedTrackInfo>;
+  /** Pre-decode and queue the next track for sample-exact gapless playback; returns null when the stream must reopen. */
+  preloadNext?(file: File): Promise<LoadedTrackInfo | null>;
+  /** Set normalization gains for the already-queued next track before the gapless boundary arrives. */
+  setQueuedNormalizeGains?(gainDb: number, rawGainDb: number): void;
+  /** Drop any pre-queued next track. */
+  clearQueued?(): void;
   play(): Promise<void>;
   pause(): void;
   seek(seconds: number): void;

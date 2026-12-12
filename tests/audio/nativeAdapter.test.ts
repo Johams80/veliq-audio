@@ -22,6 +22,8 @@ const info = (over: Partial<NativeOutputInfo> = {}): NativeOutputInfo => ({
   exclusiveRequested: false,
   exclusiveHeld: false,
   streamRate: 44100,
+  streamBits: 32,
+  streamFloat: true,
   deviceRate: 44100,
   bufferFrames: 1024,
   bufferFixed: true,
@@ -44,11 +46,31 @@ const info = (over: Partial<NativeOutputInfo> = {}): NativeOutputInfo => ({
 });
 
 let current = info();
+let preloadQueued = true;
 const fake = {
   core: {
     invoke: async (cmd: string, args?: unknown, options?: { headers?: Record<string, string> }) => {
       calls.push({ cmd, args, headers: options?.headers });
       if (cmd === 'set_output' || cmd === 'native_info') return current;
+      if (cmd === 'preload_track') {
+        if (!preloadQueued) return { queued: false, track: null };
+        return {
+          queued: true,
+          track: {
+            trackId: Number(options?.headers?.['x-track-id']),
+            sampleRate: 96000,
+            channels: 2,
+            frames: 96000 * 2,
+            durationSec: 2,
+            bitDepth: 24,
+            codec: 'flac',
+            scan: { truePeakDbtp: -1.5, integratedLufs: -15.0, samplePeakDbfs: -1.6, clippedSamples: 0, clipEvents: 0, durationSec: 2 },
+            waveform: [[-0.5, 0.5], [-0.4, 0.4]],
+            waveformBuckets: 1,
+            output: { ...current, streamRate: 96000, deviceRate: 96000, sourceRate: 96000 },
+          },
+        };
+      }
       if (cmd === 'load_track')
         return {
           trackId: Number(options?.headers?.['x-track-id']),
@@ -161,6 +183,7 @@ describe('TauriNativeAdapter (mock bridge)', () => {
       position: 22050,
       playing: true,
       ended: 1,
+      gaplessAdvanced: 0,
       latencySamples: 78,
       overruns: 0,
       worstCallbackRatio: 0.12,
@@ -189,6 +212,56 @@ describe('TauriNativeAdapter (mock bridge)', () => {
     expect(p.telemetry).toBe('native-ipc');
     expect(p.chain?.stages.at(-1)?.samples).toBe(12 + Math.round(0.0015 * 96000));
     current = info();
+  });
+
+  it('preloads compatible next tracks and promotes queued track + cached analysis on gaplessAdvanced', async () => {
+    const a = await adapter();
+    await a.load(wavFile());
+    calls.length = 0;
+    preloadQueued = true;
+    const next = await a.preloadNext(wavFile());
+    expect(next).not.toBeNull();
+    expect(next?.scan?.integratedLufs).toBe(-15.0);
+    a.setQueuedNormalizeGains(-2.5, -1.5);
+    // Full analysis arrives before the gapless boundary; should be buffered until gaplessAdvanced.
+    const gotAnalysis: number[] = [];
+    const gotGapless: number[] = [];
+    a.on({
+      gaplessAdvanced: ({ track }) => gotGapless.push(track.id),
+      analysis: (res) => gotAnalysis.push(res.trackId),
+    });
+    emit('veliq://analysis', {
+      trackId: next!.id,
+      integratedLufs: -14.8,
+      loudnessRangeLu: 6.2,
+      samplePeakDbfs: -1.6,
+      truePeakDbtp: -1.5,
+      rmsDbfs: -16,
+      crestFactorDb: 14.4,
+      durationSec: 2,
+    });
+    expect(gotAnalysis).toEqual([]);
+    emit('veliq://telemetry', {
+      meter: [0, 0, 0, 0, 0, 0, 1, 128],
+      spectrum: null,
+      position: 128,
+      playing: true,
+      ended: 0,
+      gaplessAdvanced: 1,
+      latencySamples: null,
+      overruns: 0,
+      worstCallbackRatio: 0,
+    });
+    expect(gotGapless).toEqual([next!.id]);
+    expect(gotAnalysis).toEqual([next!.id]);
+    const cmds = calls.filter((c) => c.cmd === 'engine_cmd').map((c) => (c.args as { cmd: unknown }).cmd);
+    expect(cmds).toContainEqual({ type: 'queuedGain', gainDb: -2.5, rawGainDb: -1.5 });
+
+    preloadQueued = false;
+    expect(await a.preloadNext(wavFile())).toBeNull();
+    preloadQueued = true;
+    a.clearQueued();
+    expect(calls.filter((c) => c.cmd === 'engine_cmd').map((c) => (c.args as { cmd: unknown }).cmd)).toContainEqual({ type: 'clearNext' });
   });
 });
 

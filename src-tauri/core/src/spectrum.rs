@@ -54,6 +54,20 @@ impl SpectrumAnalyzer {
         }
     }
 
+    pub fn push_f64(&mut self, samples: &[f64], on_column: &mut dyn FnMut(&[f32])) {
+        let n = self.fft_size;
+        for &s in samples {
+            self.ring[self.write_pos] = s;
+            self.write_pos = (self.write_pos + 1) & (n - 1);
+            self.since_last += 1;
+            if self.since_last >= self.hop {
+                self.since_last = 0;
+                self.compute();
+                on_column(&self.column);
+            }
+        }
+    }
+
     fn compute(&mut self) {
         let n = self.fft_size;
         for i in 0..n {

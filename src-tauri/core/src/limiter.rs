@@ -7,7 +7,8 @@
 //! 3. Release holds ~30 ms after each new reduction (no gain wobble inside a
 //!    bass cycle), then recovers, more slowly while reduction is sustained.
 //!
-//! Audio is delayed by detector delay + look-ahead so the gain arrives on time.
+//! Audio is delayed by detector delay + look-ahead in 64-bit float so the gain
+//! arrives on time without truncating >24-bit signals.
 
 use crate::oversampler::TruePeakDetector;
 use crate::units::db_to_gain;
@@ -27,7 +28,7 @@ pub struct TruePeakLimiter {
     ceiling: f64,
     l: usize,
     detectors: Vec<TruePeakDetector>,
-    audio: Vec<Vec<f32>>,
+    audio: Vec<Vec<f64>>,
     audio_pos: usize,
     req: Vec<f64>,
     dq_idx: Vec<i64>,
@@ -59,7 +60,7 @@ impl TruePeakLimiter {
             ceiling: db_to_gain(o.ceiling_dbtp),
             l,
             detectors,
-            audio: vec![vec![0.0f32; latency]; o.channels],
+            audio: vec![vec![0.0f64; latency]; o.channels],
             audio_pos: 0,
             req: vec![1.0; l + 1],
             dq_idx: vec![0; l + 2],
@@ -151,8 +152,8 @@ impl TruePeakLimiter {
         }
         let pos = self.audio_pos;
         for (line, x) in self.audio.iter_mut().zip(frame.iter_mut()) {
-            let delayed = line[pos] as f64;
-            line[pos] = *x as f32;
+            let delayed = line[pos];
+            line[pos] = *x;
             *x = delayed * g;
         }
         self.audio_pos = if pos + 1 == self.latency_samples {

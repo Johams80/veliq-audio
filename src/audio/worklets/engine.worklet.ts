@@ -27,6 +27,7 @@ const FALLBACK_BATCH = 8;
 class VeliqEngineProcessor extends AudioWorkletProcessor {
   private core: EngineCore | null = null;
   private trackId = 0;
+  private queuedTrackId: number | null = null;
   private visible = true;
   private analysisTap: OutputAnalysisTap | null = null;
   private readonly postAnalysis = (frame: OutputAnalysisFrame) =>
@@ -62,6 +63,7 @@ class VeliqEngineProcessor extends AudioWorkletProcessor {
     switch (cmd.type) {
       case 'load':
         this.trackId = cmd.trackId;
+        this.queuedTrackId = null;
         if (cmd.crossfadeSamples && cmd.crossfadeSamples > 0) core.crossfadeTo(cmd.channels, cmd.crossfadeSamples);
         else core.load(cmd.channels);
         this.post({ type: 'loaded', trackId: this.trackId, frames: cmd.channels[0]?.length ?? 0, sourceChannels: cmd.channels.length });
@@ -112,6 +114,17 @@ class VeliqEngineProcessor extends AudioWorkletProcessor {
       case 'rawGain':
         core.setRawGainDb(cmd.db);
         break;
+      case 'queueNext':
+        this.queuedTrackId = cmd.trackId;
+        core.queueNext(cmd.channels);
+        break;
+      case 'clearNext':
+        this.queuedTrackId = null;
+        core.clearQueued();
+        break;
+      case 'queuedGain':
+        core.setQueuedGains(cmd.gainDb, cmd.rawGainDb);
+        break;
     }
   }
 
@@ -131,6 +144,14 @@ class VeliqEngineProcessor extends AudioWorkletProcessor {
       ended: () => {
         Atomics.add(state, ST.ended, 1);
         this.post({ type: 'ended' });
+      },
+      gaplessAdvanced: () => {
+        const id = this.queuedTrackId;
+        if (id !== null) {
+          this.trackId = id;
+          this.queuedTrackId = null;
+          this.post({ type: 'gaplessAdvanced', trackId: id });
+        }
       },
     };
   }
@@ -156,6 +177,14 @@ class VeliqEngineProcessor extends AudioWorkletProcessor {
         }
       },
       ended: () => this.post({ type: 'ended' }),
+      gaplessAdvanced: () => {
+        const id = this.queuedTrackId;
+        if (id !== null) {
+          this.trackId = id;
+          this.queuedTrackId = null;
+          this.post({ type: 'gaplessAdvanced', trackId: id });
+        }
+      },
     };
   }
 

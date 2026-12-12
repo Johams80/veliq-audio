@@ -116,7 +116,7 @@ function PlaybackPanel() {
         <p className="small muted">
           Pause, seek and loop use a {APP_CONFIG.audio.declickMs} ms click-free ramp; A/B switching uses a {APP_CONFIG.audio.abCrossfadeMs} ms crossfade.
         </p>
-        <p className="small muted">Gapless playback and crossfade between tracks aren’t built yet, so they aren’t offered here.</p>
+        <p className="small muted">Consecutive tracks at the same sample rate play gaplessly when crossfade is at 0, or overlap with equal-power gains when crossfade is on. Tracks whose sample rate requires reopening the output switch bit-perfectly between tracks.</p>
       </section>
     </div>
   );
@@ -264,7 +264,7 @@ function NativeOutputPanel() {
           <tr>
             <td>Bit depth</td>
             <td data-k="native-bits">
-              engine 64-bit float math → 32-bit float stream → {n.deviceBits ? `${n.deviceBits}-bit ${n.deviceFloat ? 'float' : 'integer'} reported at the hardware` : 'hardware format not reported'}
+              engine 64-bit float math → {n.streamBits ? `${n.streamBits}-bit ${n.streamFloat ? 'float' : 'integer'}` : '32-bit float'} stream → {n.deviceBits ? `${n.deviceBits}-bit ${n.deviceFloat ? 'float' : 'integer'} reported at the hardware` : 'hardware format not reported'}
             </td>
           </tr>
           <tr>

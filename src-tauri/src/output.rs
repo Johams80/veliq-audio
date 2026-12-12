@@ -16,9 +16,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 use veliq_core::crossfeed::CrossfeedLevel;
 use veliq_core::eq::{BandKind, EqBand, EqSettings};
-use veliq_core::oversampler::measure_true_peak;
 use veliq_core::output_analysis::OutputAnalysisTap;
-use veliq_core::resample::resample;
+use veliq_core::oversampler::measure_true_peak_f64;
+use veliq_core::resample::resample_f64;
 use veliq_core::tone::ToneSettings;
 use veliq_core::units::gain_to_db;
 use veliq_core::{AbMode, Engine, EngineConfig, Track};
@@ -36,6 +36,11 @@ use crate::telemetry::{CallbackSink, SharedTelemetry};
 pub enum EngineCmd {
     Play,
     Pause,
+    ClearNext,
+    QueuedGain {
+        gain_db: f64,
+        raw_gain_db: f64,
+    },
     Seek {
         sample: usize,
     },
@@ -129,6 +134,9 @@ fn eq_settings(bands: &[EqBandDto], preamp_db: f64) -> EqSettings {
 /// Commands to the audio thread (never allocate on the receiving side).
 enum Cmd {
     Load(Arc<Track>),
+    /// Pre-queue the next track for sample-exact gapless transition at track end.
+    QueueNext(Arc<Track>, (f64, f64)),
+    ClearNext,
     /// Start a track now, crossfading out of the playing one over this many samples.
     Crossfade(Arc<Track>, usize),
     Engine(EngineCmd),
@@ -153,6 +161,9 @@ pub struct OutputInfo {
     pub exclusive_held: bool,
     /// Rate the stream (and engine) runs at.
     pub stream_rate: u32,
+    /// Bit depth and float/int representation of the HAL stream fed to CoreAudio/cpal.
+    pub stream_bits: u32,
+    pub stream_float: bool,
     /// Rate the hardware reports after we asked for `stream_rate` (macOS); 0 if unknown.
     pub device_rate: f64,
     pub buffer_frames: u32,
@@ -191,6 +202,11 @@ pub enum Ctl {
         crossfade_ms: u32,
         reply: Sender<Result<LoadInfo, String>>,
     },
+    QueueNext {
+        track: Arc<Track>,
+        reply: Sender<Result<Option<OutputInfo>, String>>,
+    },
+    GaplessAdvanced,
     Engine(EngineCmd),
     SetOutput {
         device: Option<String>,
@@ -233,6 +249,8 @@ struct Control {
     stream: Option<Box<dyn std::any::Any>>,
     audio_tx: Option<Sender<Cmd>>,
     stream_rate: u32,
+    stream_bits: u32,
+    stream_float: bool,
     device_name: String,
     follow_default: bool,
     /// While VELIQ holds a device exclusively in "System default" mode, macOS moves the
@@ -283,6 +301,10 @@ struct Control {
     source: Option<Arc<Track>>,
     playing: Option<Arc<Track>>,
     playback_peak_dbtp: Option<f64>,
+    queued_source: Option<Arc<Track>>,
+    queued_playing: Option<Arc<Track>>,
+    queued_peak_dbtp: Option<f64>,
+    queued_gains: Option<(f64, f64)>,
     error: Option<String>,
     garbage_tx: Sender<Garbage>,
 }
@@ -310,6 +332,8 @@ pub fn spawn(telemetry: SharedTelemetry, on_route: Box<dyn Fn(OutputInfo) + Send
                 stream: None,
                 audio_tx: None,
                 stream_rate: 0,
+                stream_bits: 32,
+                stream_float: true,
                 device_name: String::new(),
                 follow_default: true,
                 pinned: None,
@@ -352,6 +376,10 @@ pub fn spawn(telemetry: SharedTelemetry, on_route: Box<dyn Fn(OutputInfo) + Send
                 source: None,
                 playing: None,
                 playback_peak_dbtp: None,
+                queued_source: None,
+                queued_playing: None,
+                queued_peak_dbtp: None,
+                queued_gains: None,
                 error: None,
                 garbage_tx,
             };
@@ -362,6 +390,13 @@ pub fn spawn(telemetry: SharedTelemetry, on_route: Box<dyn Fn(OutputInfo) + Send
 }
 
 impl Control {
+    fn clear_queued_state(&mut self) {
+        self.queued_source = None;
+        self.queued_playing = None;
+        self.queued_peak_dbtp = None;
+        self.queued_gains = None;
+    }
+
     fn run(&mut self, rx: Receiver<Ctl>) {
         loop {
             // Also look at the device list once a second: CoreAudio does not always notify while
@@ -399,6 +434,22 @@ impl Control {
                 } => {
                     let r = self.load(track, crossfade_ms);
                     let _ = reply.send(r);
+                }
+                Ctl::QueueNext { track, reply } => {
+                    let queued = self.queue_next(track);
+                    let _ = reply.send(Ok(queued.then(|| self.info())));
+                }
+                Ctl::GaplessAdvanced => {
+                    if self.queued_playing.is_some() {
+                        self.source = self.queued_source.take();
+                        self.playing = self.queued_playing.take();
+                        self.playback_peak_dbtp = self.queued_peak_dbtp.take();
+                        if let Some((g, rg)) = self.queued_gains.take() {
+                            self.mirror.gain_db = g;
+                            self.mirror.raw_gain_db = rg;
+                        }
+                        self.emit_route(false);
+                    }
                 }
                 Ctl::Engine(cmd) => self.engine(cmd),
                 Ctl::SetOutput {
@@ -602,10 +653,13 @@ impl Control {
     fn emit_route(&mut self, always: bool) {
         let info = self.info();
         let key = format!(
-            "{}|{}|{}|{:?}|{:?}|{}",
+            "{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}",
             info.device_name,
             info.exclusive_held,
             info.stream_rate,
+            info.stream_bits,
+            info.stream_float,
+            info.source_rate,
             info.hw_volume.map(|v| ((v.db * 10.0).round(), v.muted)),
             (&info.error, info.playback_peak_dbtp, info.device_rate, info.device_bits),
             info.devices
@@ -637,6 +691,19 @@ impl Control {
             }
             EngineCmd::Gain { db } => m.gain_db = *db,
             EngineCmd::RawGain { db } => m.raw_gain_db = *db,
+            EngineCmd::QueuedGain {
+                gain_db,
+                raw_gain_db,
+            } => {
+                if self.queued_playing.is_some() {
+                    self.queued_gains = Some((*gain_db, *raw_gain_db));
+                }
+            }
+            EngineCmd::ClearNext => {
+                self.clear_queued_state();
+                self.send(Cmd::ClearNext);
+                return;
+            }
             EngineCmd::Limiter {
                 enabled,
                 ceiling_dbtp,
@@ -858,6 +925,7 @@ impl Control {
     }
 
     fn load(&mut self, track: Arc<Track>, crossfade_ms: u32) -> Result<LoadInfo, String> {
+        self.clear_queued_state();
         let target = self.resolve().ok_or("no audio output device")?;
         let (rate, factor) = self.plan(&target, track.sample_rate);
         let rebuild = self.stream.is_none() || self.engine_rate != rate || self.factor != factor;
@@ -874,7 +942,41 @@ impl Control {
         })
     }
 
+    /// Pre-queue `source` for sample-exact gapless playback when it matches the running stream.
+    fn queue_next(&mut self, source: Arc<Track>) -> bool {
+        if self.stream.is_none() || self.audio_tx.is_none() || self.stream_rate == 0 {
+            return false;
+        }
+        let Some(target) = self.resolve() else {
+            return false;
+        };
+        let (rate, factor) = self.plan(&target, source.sample_rate);
+        if rate != self.engine_rate || factor != self.factor {
+            return false;
+        }
+        let playing = if source.sample_rate == self.stream_rate {
+            self.queued_peak_dbtp = None;
+            source.clone()
+        } else {
+            let track = convert(&source, self.stream_rate);
+            let peak = track
+                .channels
+                .iter()
+                .map(|ch| measure_true_peak_f64(ch, 4))
+                .fold(0.0, f64::max);
+            self.queued_peak_dbtp = Some(gain_to_db(peak)).filter(|db| db.is_finite());
+            Arc::new(track)
+        };
+        let gains = (self.mirror.gain_db, self.mirror.raw_gain_db);
+        self.queued_source = Some(source);
+        self.queued_playing = Some(playing.clone());
+        self.queued_gains = Some(gains);
+        self.send(Cmd::QueueNext(playing, gains));
+        true
+    }
+
     fn rebuild_keep_position(&mut self) -> Result<(), String> {
+        self.clear_queued_state();
         let (pos, was_playing) = self
             .telemetry
             .lock()
@@ -924,7 +1026,7 @@ impl Control {
             let peak = track
                 .channels
                 .iter()
-                .map(|ch| measure_true_peak(ch, 4))
+                .map(|ch| measure_true_peak_f64(ch, 4))
                 .fold(0.0, f64::max);
             self.playback_peak_dbtp = Some(gain_to_db(peak)).filter(|db| db.is_finite());
             Arc::new(track)
@@ -1174,6 +1276,9 @@ impl Control {
                 }
             };
             self.buffer_fixed = fixed;
+            let fmt = hal.stream_format();
+            self.stream_bits = fmt.bits();
+            self.stream_float = fmt.is_float();
             self.io_stats = Some(hal.stats());
             self.io_last_calls = 0;
             self.io_traces_left = 4;
@@ -1206,6 +1311,8 @@ impl Control {
                     })?
                 }
             };
+            self.stream_bits = 32;
+            self.stream_float = true;
             stream
                 .play()
                 .map_err(|e| format!("could not start output: {e}"))?;
@@ -1239,8 +1346,8 @@ impl Control {
         e
     }
 
-    /// Render interleaved stereo at the stream rate.
-    fn make_renderer(&self, rate: f64) -> (Box<dyn FnMut(&mut [f32]) + Send>, Sender<Cmd>) {
+    /// Render interleaved stereo in full 64-bit float at the stream rate.
+    fn make_renderer(&self, rate: f64) -> (Box<dyn FnMut(&mut [f64]) + Send>, Sender<Cmd>) {
         let mut engine = self.make_engine(rate);
         let mut analysis = self.mirror.output_analysis.then(|| OutputAnalysisTap::new(rate));
         let mut analysis_visible = self.mirror.visible;
@@ -1249,13 +1356,15 @@ impl Control {
         let mut sink = CallbackSink::new(self.telemetry.clone());
         let garbage = self.garbage_tx.clone();
         // Scratch blocks allocated up front: the callback itself never allocates.
-        let mut left = vec![0f32; BLOCK];
-        let mut right = vec![0f32; BLOCK];
-        let render = move |out: &mut [f32]| {
+        let mut left = vec![0f64; BLOCK];
+        let mut right = vec![0f64; BLOCK];
+        let render = move |out: &mut [f64]| {
             let t0 = Instant::now();
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
                     Cmd::Load(t) => engine.load(t),
+                    Cmd::QueueNext(t, gains) => engine.queue_next(t, Some(gains)),
+                    Cmd::ClearNext => engine.clear_queued(),
                     Cmd::Crossfade(t, n) => engine.crossfade_to(t, n),
                     Cmd::Analyzer(a) => {
                         if let Some(old) = engine.set_analyzer(a) {
@@ -1276,10 +1385,12 @@ impl Control {
             let frames_total = out.len() / 2;
             for block in out.chunks_mut(BLOCK * 2) {
                 let frames = block.len() / 2;
-                engine.render(&mut left[..frames], &mut right[..frames], &mut sink);
+                engine.render_f64(&mut left[..frames], &mut right[..frames], &mut sink);
                 if analysis_visible {
                     if let Some(tap) = &mut analysis {
-                        tap.push(&left[..frames], &right[..frames], |frame| sink.output_analysis(frame));
+                        tap.push_f64(&left[..frames], &right[..frames], |frame| {
+                            sink.output_analysis(frame)
+                        });
                     }
                 }
                 for (i, stereo) in block.chunks_exact_mut(2).enumerate() {
@@ -1287,7 +1398,7 @@ impl Control {
                     stereo[1] = right[i];
                 }
             }
-            if let Some(t) = engine.take_retired() {
+            while let Some(t) = engine.take_retired() {
                 let _ = garbage.send(Garbage::Track(t));
             }
             let budget = frames_total as f64 / rate;
@@ -1306,7 +1417,17 @@ impl Control {
         let (mut render, tx) = self.make_renderer(config.sample_rate.0 as f64);
         let err_tx = self.ctl_tx.clone();
         let gen = self.stream_gen;
-        let data = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| render(out);
+        let mut buf64 = Vec::<f64>::new();
+        let data = move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            if buf64.len() < out.len() {
+                buf64.resize(out.len(), 0.0);
+            }
+            let slice = &mut buf64[..out.len()];
+            render(slice);
+            for (d, &s) in out.iter_mut().zip(slice.iter()) {
+                *d = s as f32;
+            }
+        };
         let err = move |e: cpal::StreamError| {
             eprintln!("VELIQ output error: {e}");
             let _ = err_tx.send(Ctl::StreamError(gen));
@@ -1347,6 +1468,8 @@ impl Control {
             exclusive_requested: self.exclusive_requested,
             exclusive_held: self.exclusive_held,
             stream_rate: self.stream_rate,
+            stream_bits: self.stream_bits,
+            stream_float: self.stream_float,
             device_rate: platform::nominal_rate(&self.device_name).unwrap_or(0.0),
             buffer_frames: if self.buffer_fixed {
                 self.buffer_frames
@@ -1374,6 +1497,11 @@ fn apply(engine: &mut Engine, c: EngineCmd) {
     match c {
         EngineCmd::Play => engine.play(),
         EngineCmd::Pause => engine.pause(),
+        EngineCmd::ClearNext => engine.clear_queued(),
+        EngineCmd::QueuedGain {
+            gain_db,
+            raw_gain_db,
+        } => engine.set_queued_gains(gain_db, raw_gain_db),
         EngineCmd::Seek { sample } => engine.seek(sample),
         EngineCmd::Loop { a, b, enabled } => engine.set_loop(a, b, enabled),
         EngineCmd::Ab { mode } => engine.set_ab(if mode == "raw" {
@@ -1409,7 +1537,7 @@ fn convert(t: &Track, rate: u32) -> Track {
         let handles: Vec<_> = t
             .channels
             .iter()
-            .map(|ch| s.spawn(move || resample(ch, t.sample_rate, rate)))
+            .map(|ch| s.spawn(move || resample_f64(ch, t.sample_rate, rate)))
             .collect();
         handles
             .into_iter()

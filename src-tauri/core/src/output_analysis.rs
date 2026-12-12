@@ -64,27 +64,36 @@ impl OutputAnalysisTap {
 
     pub fn push(&mut self, left: &[f32], right: &[f32], mut publish: impl FnMut(OutputAnalysisFrame)) {
         for (&left, &right) in left.iter().zip(right) {
-            let l = f64::from(left);
-            let r = f64::from(right);
-            let a = self.filters[0].tick(l);
-            let b = self.filters[1].tick(r);
-            let frame = &mut self.frame;
-            frame.weighted += a * a + b * b;
-            frame.left += l * l;
-            frame.right += r * r;
-            frame.cross += l * r;
-            frame.peak = frame.peak.max(left.abs()).max(right.abs());
-            if frame.frames < SNAPSHOT_FRAMES {
-                let offset = frame.frames * 2;
-                frame.samples[offset] = left;
-                frame.samples[offset + 1] = right;
-            }
-            frame.frames += 1;
-            if frame.frames == self.packet_frames {
-                frame.sample_count = frame.frames.min(SNAPSHOT_FRAMES) * 2;
-                let rate = frame.sample_rate;
-                publish(std::mem::replace(frame, OutputAnalysisFrame::new(rate)));
-            }
+            self.push_sample(f64::from(left), f64::from(right), &mut publish);
+        }
+    }
+
+    pub fn push_f64(&mut self, left: &[f64], right: &[f64], mut publish: impl FnMut(OutputAnalysisFrame)) {
+        for (&left, &right) in left.iter().zip(right) {
+            self.push_sample(left, right, &mut publish);
+        }
+    }
+
+    #[inline]
+    fn push_sample(&mut self, l: f64, r: f64, publish: &mut impl FnMut(OutputAnalysisFrame)) {
+        let a = self.filters[0].tick(l);
+        let b = self.filters[1].tick(r);
+        let frame = &mut self.frame;
+        frame.weighted += a * a + b * b;
+        frame.left += l * l;
+        frame.right += r * r;
+        frame.cross += l * r;
+        frame.peak = frame.peak.max(l.abs() as f32).max(r.abs() as f32);
+        if frame.frames < SNAPSHOT_FRAMES {
+            let offset = frame.frames * 2;
+            frame.samples[offset] = l as f32;
+            frame.samples[offset + 1] = r as f32;
+        }
+        frame.frames += 1;
+        if frame.frames == self.packet_frames {
+            frame.sample_count = frame.frames.min(SNAPSHOT_FRAMES) * 2;
+            let rate = frame.sample_rate;
+            publish(std::mem::replace(frame, OutputAnalysisFrame::new(rate)));
         }
     }
 }

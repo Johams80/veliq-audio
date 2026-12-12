@@ -16,6 +16,9 @@ export type EngineCommand =
       config: EngineCoreConfig;
     }
   | { type: 'load'; channels: Float32Array[]; trackId: number; /** > 0: start now, crossfading out of the playing track. */ crossfadeSamples?: number }
+  | { type: 'queueNext'; channels: Float32Array[]; trackId: number }
+  | { type: 'clearNext' }
+  | { type: 'queuedGain'; gainDb: number; rawGainDb: number }
   | { type: 'play' }
   | { type: 'pause' }
   | { type: 'seek'; sample: number }
@@ -42,6 +45,7 @@ export type EngineEvent =
   | { type: 'latency'; latency: LatencyBreakdown }
   | { type: 'loaded'; trackId: number; frames: number; sourceChannels: number }
   | { type: 'ended' }
+  | { type: 'gaplessAdvanced'; trackId: number }
   | { type: 'outputAnalysis'; frame: OutputAnalysisFrame }
   /** Audio-thread render timing, about every 0.5 s (diagnostics only). */
   | { type: 'diag'; calls: number; busyMs: number; maxMs: number; overruns: number; budgetMs: number; clock: 'performance' | 'date'; gapMaxMs: number; msgMaxMs: number; msgType: string }

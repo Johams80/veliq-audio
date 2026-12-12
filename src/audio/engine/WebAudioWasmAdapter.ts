@@ -9,6 +9,7 @@ import { METER_STRIDE } from '../telemetry/meterBallistics';
 import { RingReader, ST, STATE_INTS, allocateRing, type RingBuffers } from '../telemetry/ringBuffer';
 import type { AnalysisRequest, AnalysisResponse } from '../workers/analysis.worker';
 import type {
+  AnalysisResult,
   AudioEngineAdapter,
   EngineEvents,
   LoadedTrackInfo,
@@ -26,6 +27,8 @@ function describeCommand(cmd: EngineCommand): [string, string] | null {
   switch (cmd.type) {
     case 'load':
       return ['track', `load #${cmd.trackId} (${cmd.channels[0]?.length ?? 0} frames)`];
+    case 'queueNext':
+      return ['track', `preload #${cmd.trackId} (${cmd.channels[0]?.length ?? 0} frames)`];
     case 'play':
     case 'pause':
       return ['transport', cmd.type];
@@ -81,7 +84,10 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
   private analysisSeq = 0;
   private loadSeq = 0;
   private spectrumActive = false;
+  private preloadSeq = 0;
   private track: LoadedTrackInfo | null = null;
+  private queued: LoadedTrackInfo | null = null;
+  private queuedAnalysis: AnalysisResult | null = null;
   private sourceRate: number | null = null;
   private sinkId = 'default';
 
@@ -133,6 +139,12 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
   setOutputBuffer(ms: number): void {
     this.outputBufferMs = Math.max(0, Math.min(500, Math.round(ms)));
     savePersisted('output.v1', { bufferMs: this.outputBufferMs });
+  }
+
+  private clearQueuedState(): void {
+    if (this.queued?.artworkUrl) URL.revokeObjectURL(this.queued.artworkUrl);
+    this.queued = null;
+    this.queuedAnalysis = null;
   }
 
   private syncVisibility(): void {
@@ -227,6 +239,20 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
         } else if (ev.type === 'ended') {
           diagnostics.log('track', 'ended');
           this.emit('ended');
+        } else if (ev.type === 'gaplessAdvanced') {
+          if (this.queued && this.queued.id === ev.trackId) {
+            const next = this.queued;
+            this.queued = null;
+            const pendingAnalysis = this.queuedAnalysis?.trackId === next.id ? this.queuedAnalysis : null;
+            this.queuedAnalysis = null;
+            if (this.track?.artworkUrl) URL.revokeObjectURL(this.track.artworkUrl);
+            this.track = next;
+            this.sourceRate = next.metadata.sampleRate ?? next.decodedRate;
+            this.fallbackPosition = 0;
+            diagnostics.log('track', `gapless → #${next.id} (${next.fileName})`);
+            this.emit('gaplessAdvanced', { track: next });
+            if (pendingAnalysis) this.emit('analysis', pendingAnalysis);
+          }
         } else if (ev.type === 'diag') {
           diagnostics.onWorklet(ev);
         } else if (ev.type === 'outputAnalysis' && this.outputAnalysis && this.graph === graph) {
@@ -288,6 +314,8 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
 
   async load(file: File, opts: LoadOptions = {}): Promise<LoadedTrackInfo> {
     const seq = ++this.loadSeq;
+    this.preloadSeq++;
+    this.clearQueuedState();
     const meta = await sniffMetadata(file);
     if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     const crossfade = (opts.crossfadeSec ?? 0) > 0 && this.graph !== null;
@@ -338,6 +366,60 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     return this.track;
   }
 
+  async preloadNext(file: File): Promise<LoadedTrackInfo | null> {
+    const graph = this.graph;
+    if (!graph) return null;
+    const pSeq = ++this.preloadSeq;
+    const lSeq = this.loadSeq;
+    const meta = await sniffMetadata(file);
+    if (pSeq !== this.preloadSeq || lSeq !== this.loadSeq || this.graph !== graph) return null;
+    if (meta.sampleRate && meta.sampleRate !== graph.ctx.sampleRate) return null;
+    const decoded = await decodeFile(file, graph.ctx, meta, this.shared);
+    if (pSeq !== this.preloadSeq || lSeq !== this.loadSeq || this.graph !== graph) return null;
+    const frames = decoded.channels[0]?.length ?? 0;
+    const engineCopies = decoded.channels.map((c) => this.toEngineBuffer(c));
+    const { picture, ...metadata } = decoded.metadata;
+    const artworkUrl = picture ? URL.createObjectURL(new Blob([picture.data as BlobPart], { type: picture.mime })) : null;
+    this.clearQueuedState();
+    const info: LoadedTrackInfo = {
+      id: decoded.id,
+      fileName: file.name,
+      fileSize: file.size,
+      metadata,
+      artworkUrl,
+      decodedRate: decoded.decodedRate,
+      contextRate: graph.ctx.sampleRate,
+      resampledOnDecode: decoded.resampledOnDecode,
+      durationSec: decoded.durationSec,
+      frames,
+      sourceChannels: decoded.channels.length,
+      scan: null,
+    };
+    this.queued = info;
+    const scan = await this.runAnalysis(decoded.id, decoded.channels, decoded.decodedRate).catch((e: unknown) => {
+      this.emit('error', `Analysis failed: ${String(e)}`);
+      return null;
+    });
+    if (pSeq !== this.preloadSeq || lSeq !== this.loadSeq || this.graph !== graph || this.queued?.id !== info.id) {
+      if (this.queued?.id === info.id) this.clearQueuedState();
+      else if (artworkUrl) URL.revokeObjectURL(artworkUrl);
+      return null;
+    }
+    info.scan = scan;
+    this.sendAudio({ type: 'queueNext', channels: engineCopies, trackId: decoded.id }, engineCopies);
+    return info;
+  }
+
+  setQueuedNormalizeGains(gainDb: number, rawGainDb: number): void {
+    if (this.queued) this.send({ type: 'queuedGain', gainDb, rawGainDb });
+  }
+
+  clearQueued(): void {
+    this.preloadSeq++;
+    this.clearQueuedState();
+    this.send({ type: 'clearNext' });
+  }
+
   /** Resolves with the quick scan (or null after a timeout); emits 'analysis' when the full report arrives. */
   private async runAnalysis(trackId: number, channels: Float32Array[], sampleRate: number): Promise<QuickScan | null> {
     if (typeof Worker === 'undefined') return null;
@@ -361,11 +443,17 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
           if (!settled) {
             settled = true;
             resolve(msg.scan);
-          } else this.emit('scan', { trackId, scan: msg.scan });
+          } else if (this.queued?.id === trackId) {
+            this.queued.scan = msg.scan;
+          } else {
+            this.emit('scan', { trackId, scan: msg.scan });
+          }
           return;
         }
         w.removeEventListener('message', onMsg);
-        this.emit('analysis', { trackId, loudness: msg.loudness, peaks: msg.peaks });
+        const result: AnalysisResult = { trackId, loudness: msg.loudness, peaks: msg.peaks };
+        if (this.queued?.id === trackId) this.queuedAnalysis = result;
+        else this.emit('analysis', result);
       };
       w.addEventListener('message', onMsg);
       const req: AnalysisRequest = { id, channels, sampleRate, buckets: WAVEFORM_BUCKETS };
@@ -513,6 +601,8 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
   }
 
   async dispose(): Promise<void> {
+    if (this.track?.artworkUrl) URL.revokeObjectURL(this.track.artworkUrl);
+    this.clearQueuedState();
     this.worker?.terminate();
     this.worker = null;
     await this.graph?.ctx.close().catch(() => undefined);

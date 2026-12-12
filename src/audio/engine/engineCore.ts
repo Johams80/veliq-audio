@@ -17,6 +17,7 @@ export interface TelemetrySink {
   spectrum(column: Float32Array): void;
   transport(positionSamples: number, playing: boolean): void;
   ended(): void;
+  gaplessAdvanced?(): void;
 }
 
 type Pending =
@@ -111,6 +112,10 @@ export class EngineCore {
   private fadeGain = 1;
   private fadeIndex = 0;
   private fadeSamples = 0;
+  /** Pre-queued next track for sample-exact gapless transition at the active track's end. */
+  private queued: Float32Array[] | null = null;
+  private queuedLength = 0;
+  private queuedGains: { gainDb: number; rawGainDb: number } | null = null;
 
   constructor(cfg: EngineCoreConfig, private readonly sink: TelemetrySink) {
     this.sampleRate = cfg.sampleRate;
@@ -142,6 +147,7 @@ export class EngineCore {
   // ---- commands -----------------------------------------------------------
 
   load(channels: Float32Array[]): void {
+    this.clearQueued();
     // Swapping the buffer under a sounding output is a hard step (a pop or a
     // burst of rattle between songs). Ramp down first, swap at silence.
     if (this.playing && this.declick > 0) {
@@ -157,6 +163,7 @@ export class EngineCore {
    * left of it). When nothing is sounding (paused, mid-ramp, looping), this is a plain load + play.
    */
   crossfadeTo(channels: Float32Array[], samples: number): void {
+    this.clearQueued();
     const n = Math.min(Math.round(samples), this.length - this.pos);
     const sounding = this.playing && this.pending.kind === 'none' && this.declick === this.declickSamples && !this.loopOn;
     if (!sounding || n < this.declickSamples * 4 || !channels[0]?.length) {
@@ -189,7 +196,36 @@ export class EngineCore {
     this.fadeSamples = 0;
   }
 
+  queueNext(channels: Float32Array[], gains?: { gainDb: number; rawGainDb: number }): void {
+    if (!channels[0]?.length) {
+      this.clearQueued();
+      return;
+    }
+    this.queued = channels;
+    this.queuedLength = channels[0].length;
+    this.queuedGains = gains ?? null;
+    if (this.pending.kind === 'end') {
+      this.pending = { kind: 'none' };
+      if (this.playing) this.declickTarget = this.declickSamples;
+    }
+  }
+
+  setQueuedGains(gainDb: number, rawGainDb: number): void {
+    if (this.queued) this.queuedGains = { gainDb, rawGainDb };
+  }
+
+  clearQueued(): void {
+    this.queued = null;
+    this.queuedLength = 0;
+    this.queuedGains = null;
+  }
+
+  get hasQueued(): boolean {
+    return this.queued !== null;
+  }
+
   private swapSource(channels: Float32Array[]): void {
+    this.clearQueued();
     this.endCrossfade();
     this.source = channels;
     this.length = channels[0]?.length ?? 0;
@@ -366,6 +402,7 @@ export class EngineCore {
       // --- source with declick ramp
       let l = 0;
       let r = 0;
+      let pendingSwapGains: { gainDb: number; rawGainDb: number } | null = null;
       if (this.playing) {
         if (this.declick < this.declickTarget) this.declick++;
         else if (this.declick > this.declickTarget) this.declick--;
@@ -402,15 +439,29 @@ export class EngineCore {
         else if (this.loopOn && this.pending.kind === 'none' && this.pos >= this.loopB - this.declickSamples) {
           this.pending = { kind: 'jump', to: this.loopA };
           this.declickTarget = 0;
-        } else if (!this.loopOn && this.pending.kind === 'none' && this.pos >= this.length - this.declickSamples) {
+        } else if (!this.loopOn && this.pending.kind === 'none' && !this.queued && this.pos >= this.length - this.declickSamples) {
           // Fade the final few ms instead of stepping from the last sample to 0.
           this.pending = { kind: 'end' };
           this.declickTarget = 0;
         } else if (this.pos >= this.length && !this.loopOn && this.pending.kind === 'none') {
-          this.playing = false;
-          this.declick = 0;
-          this.declickTarget = 0;
-          this.sink.ended();
+          if (this.queued) {
+            pendingSwapGains = this.queuedGains;
+            this.source = this.queued;
+            this.length = this.queuedLength;
+            this.pos = 0;
+            this.queued = null;
+            this.queuedLength = 0;
+            this.queuedGains = null;
+            this.endCrossfade();
+            src0 = this.source[0];
+            src1 = this.source[1] ?? src0;
+            this.sink.gaplessAdvanced?.();
+          } else {
+            this.playing = false;
+            this.declick = 0;
+            this.declickTarget = 0;
+            this.sink.ended();
+          }
         }
       }
 
@@ -438,6 +489,10 @@ export class EngineCore {
         frame[1] *= this.gain;
       }
       if (this.layout.limiter) this.limiter.processFrame(frame);
+      if (pendingSwapGains) {
+        this.setGainDb(pendingSwapGains.gainDb);
+        this.setRawGainDb(pendingSwapGains.rawGainDb);
+      }
 
       // --- A/B crossfade
       if (this.mix < this.mixTarget) this.mix = Math.min(this.mixTarget, this.mix + this.mixStep);

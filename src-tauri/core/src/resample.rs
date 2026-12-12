@@ -1,7 +1,7 @@
 //! Offline band-limited resampler (Kaiser-windowed sinc).
 //! Used to upsample 44.1/48 kHz tracks by an integer factor (exact polyphase
-//! coefficients), and when the output device cannot run at a track's own rate
-//! (table-driven, any ratio). The app reports either honestly.
+//! coefficients in 64-bit float), and when the output device cannot run at a
+//! track's own rate (table-driven, any ratio). The app reports either honestly.
 
 const ZERO_CROSSINGS: usize = 32;
 const PHASES: usize = 512;
@@ -29,9 +29,9 @@ fn kaiser_sinc(t: f64, cutoff: f64, half: f64, i0b: f64) -> f64 {
 }
 
 /// Polyphase coefficients for integer-factor upsampling: the same Kaiser-windowed sinc as
-/// `resample`, exact (no table interpolation). Returns (k, phases): output n·l + p sits at input
-/// position n + p/l and uses inputs n-k+1 ..= n+k.
-fn polyphase(l: usize) -> (usize, Vec<Vec<f32>>) {
+/// `resample_f64`, exact (no table interpolation). Returns (k, phases): output n·l + p sits at
+/// input position n + p/l and uses inputs n-k+1 ..= n+k.
+fn polyphase(l: usize) -> (usize, Vec<Vec<f64>>) {
     let cutoff = 0.97; // relative to the input Nyquist
     let half = ZERO_CROSSINGS as f64 / cutoff;
     let k = half.ceil() as usize; // taps on each side
@@ -41,7 +41,7 @@ fn polyphase(l: usize) -> (usize, Vec<Vec<f32>>) {
             (0..2 * k)
                 .map(|j| {
                     let i_off = j as f64 - (k as f64 - 1.0);
-                    kaiser_sinc(p as f64 / l as f64 - i_off, cutoff, half, i0b) as f32
+                    kaiser_sinc(p as f64 / l as f64 - i_off, cutoff, half, i0b)
                 })
                 .collect()
         })
@@ -49,12 +49,12 @@ fn polyphase(l: usize) -> (usize, Vec<Vec<f32>>) {
     (k, phases)
 }
 
-/// Integer-factor upsampling of a whole channel (44.1 -> 88.2 kHz, 48 -> 96 kHz ...).
-fn upsample_int(x: &[f32], l: usize) -> Vec<f32> {
+/// Integer-factor upsampling of a whole channel (44.1 -> 88.2 kHz, 48 -> 96 kHz ...) in 64-bit float.
+fn upsample_int_f64(x: &[f64], l: usize) -> Vec<f64> {
     let (k, phases) = polyphase(l);
-    let mut padded = vec![0.0f32; x.len() + 2 * k];
+    let mut padded = vec![0.0f64; x.len() + 2 * k];
     padded[k..k + x.len()].copy_from_slice(x);
-    let mut out = vec![0.0f32; x.len() * l];
+    let mut out = vec![0.0f64; x.len() * l];
     // Split the work across cores (a 4-minute track takes well under a second).
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
@@ -71,7 +71,7 @@ fn upsample_int(x: &[f32], l: usize) -> Vec<f32> {
                     // inputs n-k+1 ..= n+k live at padded[n+1 ..= n+2k]
                     let win = &padded[n + 1..n + 1 + 2 * k];
                     for (o, c) in frame.iter_mut().zip(phases.iter()) {
-                        let mut acc = 0.0f32;
+                        let mut acc = 0.0f64;
                         for (a, b) in win.iter().zip(c) {
                             acc += a * b;
                         }
@@ -84,13 +84,13 @@ fn upsample_int(x: &[f32], l: usize) -> Vec<f32> {
     out
 }
 
-/// Resample one channel from `from` Hz to `to` Hz.
-pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
+/// Resample one 64-bit float channel from `from` Hz to `to` Hz.
+pub fn resample_f64(x: &[f64], from: u32, to: u32) -> Vec<f64> {
     if from == to || x.is_empty() {
         return x.to_vec();
     }
     if to > from && to % from == 0 && to / from <= 8 {
-        return upsample_int(x, (to / from) as usize);
+        return upsample_int_f64(x, (to / from) as usize);
     }
     let ratio = to as f64 / from as f64;
     // Cutoff at the lower Nyquist (with a little guard band) so downsampling cannot alias.
@@ -123,7 +123,7 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     };
     let out_len = (x.len() as f64 * ratio).round() as usize;
     let n = x.len() as i64;
-    let mut out = vec![0.0f32; out_len];
+    let mut out = vec![0.0f64; out_len];
     for (k, o) in out.iter_mut().enumerate() {
         let center = k as f64 / ratio; // position in input samples
         let first = (center - half).ceil() as i64;
@@ -132,21 +132,30 @@ pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
             if i < 0 || i >= n {
                 continue;
             }
-            acc += x[i as usize] as f64 * kernel(center - i as f64);
+            acc += x[i as usize] * kernel(center - i as f64);
         }
-        *o = acc as f32;
+        *o = acc;
     }
     out
 }
 
+/// Resample one 32-bit float channel from `from` Hz to `to` Hz.
+pub fn resample(x: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || x.is_empty() {
+        return x.to_vec();
+    }
+    let src: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+    resample_f64(&src, from, to).into_iter().map(|v| v as f32).collect()
+}
+
 /// Real-time integer-factor upsampler for the output stream (44.1 kHz -> 88.2/176.4/352.8 kHz ...).
 /// Same filter as the offline path; delays the signal by `latency()` input samples. Never
-/// allocates after construction.
+/// allocates after construction, and accumulates in 64-bit float.
 pub struct StreamUpsampler {
     l: usize,
     k: usize,
-    phases: Vec<f32>,
-    buf: Vec<f32>,
+    phases: Vec<f64>,
+    buf: Vec<f64>,
     max_in: usize,
 }
 
@@ -166,23 +175,41 @@ impl StreamUpsampler {
         self.k
     }
 
-    /// Upsample `input` (at most `max_in` samples) into `out`, which must hold `input.len() * factor()`.
-    pub fn process(&mut self, input: &[f32], out: &mut [f32]) {
-        let m = input.len().min(self.max_in);
+    #[inline]
+    fn process_buf(&mut self, m: usize, mut write: impl FnMut(usize, f64)) {
         let k2 = 2 * self.k;
-        self.buf[k2..k2 + m].copy_from_slice(&input[..m]);
         for i in 0..m {
             // window ends at the newest sample, buf[k2 + i]: centred on input i - k
             let win = &self.buf[i + 1..i + 1 + k2];
             for p in 0..self.l {
                 let c = &self.phases[p * k2..(p + 1) * k2];
-                let mut acc = 0.0f32;
+                let mut acc = 0.0f64;
                 for (a, b) in win.iter().zip(c) {
                     acc += a * b;
                 }
-                out[i * self.l + p] = acc;
+                write(i * self.l + p, acc);
             }
         }
         self.buf.copy_within(m..m + k2, 0);
+    }
+
+    /// Upsample 64-bit float `input` (at most `max_in` samples) into `out`, which must hold
+    /// `input.len() * factor()`.
+    pub fn process_f64(&mut self, input: &[f64], out: &mut [f64]) {
+        let m = input.len().min(self.max_in);
+        let k2 = 2 * self.k;
+        self.buf[k2..k2 + m].copy_from_slice(&input[..m]);
+        self.process_buf(m, |idx, v| out[idx] = v);
+    }
+
+    /// Upsample 32-bit float `input` (at most `max_in` samples) into `out`, which must hold
+    /// `input.len() * factor()`.
+    pub fn process(&mut self, input: &[f32], out: &mut [f32]) {
+        let m = input.len().min(self.max_in);
+        let k2 = 2 * self.k;
+        for (dst, &src) in self.buf[k2..k2 + m].iter_mut().zip(&input[..m]) {
+            *dst = f64::from(src);
+        }
+        self.process_buf(m, |idx, v| out[idx] = v as f32);
     }
 }

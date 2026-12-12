@@ -1,10 +1,10 @@
-//! VELIQ native shell (Tauri v2). The web UI stays the same; when it runs
-//! inside this app, `TauriNativeAdapter` drives the native engine here instead
-//! of the browser's Web Audio engine.
-//!
-//! IPC surface:
-//!   commands  native_info, load_track (raw file bytes), engine_cmd, set_output
-//!   events    veliq://telemetry (~30 Hz), veliq://analysis, veliq://route
+//! VELIQ desktop host (Tauri): keeps the UI's IPC surface small and hands
+//! decoding, analysis and audio output off to Rust threads so the real-time
+//! callback and window never wait on each other.
+//! - Commands: `native_info`, `engine_cmd`, `set_output`, `set_hw_volume`, `load_track`, `preload_track`
+//! - Events: `veliq://telemetry` (~30 Hz meters, spectrum, position),
+//!           `veliq://analysis` (background BS.1770 / LRA per track),
+//!           `veliq://route`
 
 mod decode;
 mod output;
@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
-use veliq_core::loudness::{analyze_with_peak, quick_scan, waveform_peaks};
+use veliq_core::loudness::{analyze_with_peak_f64, quick_scan_f64, waveform_peaks_f64};
 use veliq_core::Track;
 
 use output::{Ctl, EngineCmd, OutputInfo};
@@ -105,6 +105,13 @@ struct LoadReply {
     output: OutputInfo,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreloadReply {
+    queued: bool,
+    track: Option<LoadReply>,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AnalysisEvent {
@@ -142,6 +149,7 @@ struct TelemetryEvent {
     position: usize,
     playing: bool,
     ended: u32,
+    gapless_advanced: u32,
     latency_samples: Option<usize>,
     overruns: u32,
     worst_callback_ratio: f32,
@@ -199,7 +207,7 @@ async fn set_output(
         .map_err(|_| "output did not answer".to_string())?
 }
 
-/// Body: the raw file bytes. Headers: x-track-id, x-ext (file extension hint), x-buckets.
+/// Body: the raw file bytes. Headers: x-track-id, x-ext (file extension hint), x-buckets, x-crossfade-ms.
 #[tauri::command]
 async fn load_track(
     state: State<'_, AppState>,
@@ -226,11 +234,12 @@ async fn load_track(
     let gen = analysis.next_gen();
     tauri::async_runtime::spawn_blocking(move || -> Result<LoadReply, String> {
         let d = decode::decode(bytes, ext.as_deref())?;
-        let views: Vec<&[f32]> = d.channels.iter().map(|c| c.as_slice()).collect();
         let fs = d.sample_rate as f64;
-        let scan = quick_scan(&views, fs);
-        let waveform = waveform_peaks(&views, buckets);
         let frames = d.channels[0].len();
+        let (scan, waveform) = {
+            let views: Vec<&[f64]> = d.channels.iter().map(|c| c.as_slice()).collect();
+            (quick_scan_f64(&views, fs), waveform_peaks_f64(&views, buckets))
+        };
         let track = Arc::new(Track {
             channels: d.channels,
             sample_rate: d.sample_rate,
@@ -279,6 +288,90 @@ async fn load_track(
     .map_err(|e| e.to_string())?
 }
 
+/// Pre-decode and queue the next track when it can play on the running stream (sample-exact gapless).
+#[tauri::command]
+async fn preload_track(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<PreloadReply, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("preload_track expects the file bytes as a raw body".into());
+    };
+    let bytes = bytes.clone();
+    let track_id: u64 = header(&request, "x-track-id")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let ext = header(&request, "x-ext").map(|s| s.to_ascii_lowercase());
+    let buckets: usize = header(&request, "x-buckets")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2000)
+        .clamp(100, 10_000);
+    let ctl = state.ctl.lock().map_err(|_| "engine unavailable")?.clone();
+    let analysis = state.analysis.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<PreloadReply, String> {
+        let d = decode::decode(bytes, ext.as_deref())?;
+        let fs = d.sample_rate as f64;
+        let frames = d.channels[0].len();
+        let track = Arc::new(Track {
+            channels: d.channels,
+            sample_rate: d.sample_rate,
+        });
+        let (tx, rx) = mpsc::channel();
+        ctl.send(Ctl::QueueNext {
+            track: track.clone(),
+            reply: tx,
+        })
+        .map_err(|_| "engine stopped")?;
+        let Some(output) = rx
+            .recv_timeout(Duration::from_secs(60))
+            .map_err(|_| "output did not answer")??
+        else {
+            return Ok(PreloadReply {
+                queued: false,
+                track: None,
+            });
+        };
+
+        let (scan, waveform) = {
+            let views: Vec<&[f64]> = track.channels.iter().map(|c| c.as_slice()).collect();
+            (quick_scan_f64(&views, fs), waveform_peaks_f64(&views, buckets))
+        };
+        let gen = analysis.next_gen();
+        analysis.submit(AnalysisJob {
+            gen,
+            track_id,
+            track,
+            true_peak_dbtp: scan.true_peak_dbtp,
+        });
+
+        Ok(PreloadReply {
+            queued: true,
+            track: Some(LoadReply {
+                track_id,
+                sample_rate: d.sample_rate,
+                channels: d.source_channels,
+                frames,
+                duration_sec: frames as f64 / fs,
+                bit_depth: d.bit_depth,
+                codec: d.codec,
+                scan: ScanOut {
+                    true_peak_dbtp: finite(scan.true_peak_dbtp),
+                    integrated_lufs: finite(scan.integrated_lufs),
+                    sample_peak_dbfs: scan.sample_peak_dbfs,
+                    clipped_samples: scan.clipped_samples,
+                    clip_events: scan.clip_events,
+                    duration_sec: scan.duration_sec,
+                },
+                waveform,
+                waveform_buckets: buckets,
+                output,
+            }),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn start_analysis_worker(app: AppHandle, queue: Arc<AnalysisQueue>) {
     std::thread::Builder::new()
         .name("veliq-analysis".into())
@@ -300,8 +393,8 @@ fn start_analysis_worker(app: AppHandle, queue: Arc<AnalysisQueue>) {
             if queue.latest_gen.load(Ordering::Acquire) != job.gen {
                 continue;
             }
-            let views: Vec<&[f32]> = job.track.channels.iter().map(|c| c.as_slice()).collect();
-            let r = analyze_with_peak(&views, job.track.sample_rate as f64, Some(job.true_peak_dbtp));
+            let views: Vec<&[f64]> = job.track.channels.iter().map(|c| c.as_slice()).collect();
+            let r = analyze_with_peak_f64(&views, job.track.sample_rate as f64, Some(job.true_peak_dbtp));
             if queue.latest_gen.load(Ordering::Acquire) != job.gen {
                 continue;
             }
@@ -322,7 +415,7 @@ fn start_analysis_worker(app: AppHandle, queue: Arc<AnalysisQueue>) {
         .expect("spawn analysis worker");
 }
 
-fn start_telemetry(app: AppHandle, shared: SharedTelemetry) {
+fn start_telemetry(app: AppHandle, shared: SharedTelemetry, ctl: Sender<Ctl>) {
     std::thread::Builder::new()
         .name("veliq-telemetry".into())
         .spawn(move || {
@@ -332,6 +425,9 @@ fn start_telemetry(app: AppHandle, shared: SharedTelemetry) {
                 match shared.lock() {
                     Ok(mut s) => s.drain_into(&mut t),
                     Err(_) => continue,
+                }
+                if t.gapless_advanced > 0 {
+                    let _ = ctl.send(Ctl::GaplessAdvanced);
                 }
                 let n = t.frames.max(1) as f64;
                 let ev = TelemetryEvent {
@@ -367,6 +463,7 @@ fn start_telemetry(app: AppHandle, shared: SharedTelemetry) {
                     position: t.position,
                     playing: t.playing,
                     ended: t.ended,
+                    gapless_advanced: t.gapless_advanced,
                     latency_samples: t.latency,
                     overruns: t.overruns,
                     worst_callback_ratio: t.worst_callback_ratio,
@@ -400,7 +497,7 @@ pub fn run() {
             }));
             let analysis = AnalysisQueue::new();
             start_analysis_worker(handle.clone(), analysis.clone());
-            start_telemetry(handle, shared);
+            start_telemetry(handle, shared, ctl.clone());
             app.manage(AppState {
                 ctl: Mutex::new(ctl),
                 analysis,
@@ -412,7 +509,8 @@ pub fn run() {
             engine_cmd,
             set_output,
             set_hw_volume,
-            load_track
+            load_track,
+            preload_track
         ])
         .build(tauri::generate_context!())
         .expect("error while building VELIQ")

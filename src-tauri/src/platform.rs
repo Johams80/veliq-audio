@@ -21,6 +21,36 @@ pub struct DeviceInfo {
     pub hog_pid: i32,
 }
 
+/// Sample format negotiated on the CoreAudio HAL input bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamSampleFormat {
+    Int32,
+    Float64,
+    Float32,
+}
+
+impl StreamSampleFormat {
+    pub fn bits(self) -> u32 {
+        match self {
+            StreamSampleFormat::Int32 => 32,
+            StreamSampleFormat::Float64 => 64,
+            StreamSampleFormat::Float32 => 32,
+        }
+    }
+
+    pub fn is_float(self) -> bool {
+        !matches!(self, StreamSampleFormat::Int32)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StreamSampleFormat::Int32 => "32-bit int",
+            StreamSampleFormat::Float64 => "64-bit float",
+            StreamSampleFormat::Float32 => "32-bit float",
+        }
+    }
+}
+
 /// Timestamped trace line in the terminal (and native-build.log), for diagnosing output problems.
 pub fn trace(msg: impl AsRef<str>) {
     use std::sync::OnceLock;
@@ -67,7 +97,7 @@ pub use other::*;
 
 #[cfg(not(target_os = "macos"))]
 mod other {
-    use super::DeviceInfo;
+    use super::{DeviceInfo, StreamSampleFormat};
     pub const EXCLUSIVE_SUPPORTED: bool = false;
     pub fn list_output_devices() -> Vec<DeviceInfo> {
         Vec::new()
@@ -122,11 +152,14 @@ mod other {
         pub fn stats(&self) -> std::sync::Arc<super::IoStats> {
             std::sync::Arc::new(super::IoStats::default())
         }
+        pub fn stream_format(&self) -> StreamSampleFormat {
+            StreamSampleFormat::Float32
+        }
         pub fn start(
             _name: &str,
             _rate: f64,
             _frames: u32,
-            _render: Box<dyn FnMut(&mut [f32]) + Send>,
+            _render: Box<dyn FnMut(&mut [f64]) + Send>,
         ) -> Result<(HalStream, bool), String> {
             Err("direct hardware output is implemented for macOS only".into())
         }
@@ -142,7 +175,7 @@ mod other {
 #[cfg(target_os = "macos")]
 mod mac {
     use super::DeviceInfo;
-    use super::{HwVolume, PhysFormat};
+    use super::{HwVolume, PhysFormat, StreamSampleFormat};
     use core_foundation_sys::base::CFRelease;
     use core_foundation_sys::string::{kCFStringEncodingUTF8, CFStringGetCString, CFStringRef};
     use coreaudio_sys::{
@@ -187,6 +220,8 @@ mod mac {
     const PHYS_FORMATS: u32 = fourcc(b"pfta");
     const LPCM: u32 = fourcc(b"lpcm");
     const FLAG_FLOAT: u32 = 1;
+    const FLAG_SIGNED_INT: u32 = 1 << 2;
+    const FLAG_PACKED: u32 = 1 << 3;
     const BUFFER_FRAME_SIZE: u32 = fourcc(b"fsiz");
 
     fn addr(selector: u32, scope: u32) -> AudioObjectPropertyAddress {
@@ -611,7 +646,7 @@ mod mac {
     pub fn can_start(name: &str, rate: f64) -> bool {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let c2 = calls.clone();
-        let render: Box<dyn FnMut(&mut [f32]) + Send> = Box::new(move |b: &mut [f32]| {
+        let render: Box<dyn FnMut(&mut [f64]) + Send> = Box::new(move |b: &mut [f64]| {
             b.fill(0.0);
             c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
@@ -633,7 +668,7 @@ mod mac {
             let name = name_of(id);
             let calls = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let c2 = calls.clone();
-            let render: Box<dyn FnMut(&mut [f32]) + Send> = Box::new(move |b: &mut [f32]| {
+            let render: Box<dyn FnMut(&mut [f64]) + Send> = Box::new(move |b: &mut [f64]| {
                 b.fill(0.0);
                 c2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             });
@@ -642,8 +677,9 @@ mod mac {
                 Ok(s) => {
                     std::thread::sleep(std::time::Duration::from_millis(300));
                     let n = calls.load(std::sync::atomic::Ordering::Relaxed);
+                    let fmt = s.stream_format().label();
                     drop(s);
-                    format!("starts, {n} callbacks")
+                    format!("starts, {n} callbacks ({fmt})")
                 }
                 Err(e) => e,
             };
@@ -678,35 +714,38 @@ mod mac {
         }
     }
 
-    /// Switch the hardware to its highest-resolution PCM format at `rate` (e.g. 24-bit instead of 16-bit)
-    /// and return what it runs at afterwards.
+    /// Switch the hardware to its highest-resolution PCM format at `rate` (e.g. 24-bit or 32-bit
+    /// instead of 16-bit/24-bit) and return what it runs at afterwards.
     pub fn best_physical_format(name: &str, rate: f64) -> Option<PhysFormat> {
         const NON_MIXABLE: u32 = 1 << 6; // kAudioFormatFlagIsNonMixable
         let id = find(name)?;
         let st = first_output_stream(id)?;
         let cur = get::<AudioStreamBasicDescription>(st, PHYS_FORMAT, GLOBAL)?;
         // Only normal ("mixable") PCM formats: a non-mixable format bypasses CoreAudio's
-        // conversion, and the device then refuses to start float output at all.
+        // conversion, and the device then refuses to start float/PCM output at all.
         let usable = |f: &AudioStreamBasicDescription| {
             f.mFormatID == LPCM && f.mFormatFlags & NON_MIXABLE == 0
         };
-        let needs_change =
-            !usable(&cur) || cur.mBitsPerChannel < 24 || (cur.mSampleRate - rate).abs() > 0.5;
+        let best = get_vec::<AudioStreamRangedDescription>(st, PHYS_FORMATS, GLOBAL)
+            .into_iter()
+            .filter(|d| {
+                usable(&d.mFormat)
+                    && d.mFormat.mChannelsPerFrame == cur.mChannelsPerFrame
+                    && rate >= d.mSampleRateRange.mMinimum - 0.5
+                    && rate <= d.mSampleRateRange.mMaximum + 0.5
+            })
+            .max_by_key(|d| {
+                (
+                    d.mFormat.mBitsPerChannel,
+                    u32::from(d.mFormat.mFormatFlags & FLAG_FLOAT != 0),
+                )
+            });
+        let needs_change = !usable(&cur)
+            || (cur.mSampleRate - rate).abs() > 0.5
+            || best.as_ref().is_some_and(|d| {
+                d.mFormat.mBitsPerChannel > cur.mBitsPerChannel
+            });
         if needs_change {
-            let best = get_vec::<AudioStreamRangedDescription>(st, PHYS_FORMATS, GLOBAL)
-                .into_iter()
-                .filter(|d| {
-                    usable(&d.mFormat)
-                        && d.mFormat.mChannelsPerFrame == cur.mChannelsPerFrame
-                        && rate >= d.mSampleRateRange.mMinimum - 0.5
-                        && rate <= d.mSampleRateRange.mMaximum + 0.5
-                })
-                .max_by_key(|d| {
-                    (
-                        d.mFormat.mBitsPerChannel,
-                        u32::from(d.mFormat.mFormatFlags & FLAG_FLOAT != 0),
-                    )
-                });
             if let Some(d) = best {
                 let mut f = d.mFormat;
                 f.mSampleRate = rate;
@@ -853,22 +892,44 @@ mod mac {
             .map(name_of)
     }
 
+    fn asbd(fmt: StreamSampleFormat, rate: f64) -> AudioStreamBasicDescription {
+        let (flags, bits, bpf) = match fmt {
+            StreamSampleFormat::Int32 => (FLAG_SIGNED_INT | FLAG_PACKED, 32, 8),
+            StreamSampleFormat::Float64 => (FLAG_FLOAT | FLAG_PACKED, 64, 16),
+            StreamSampleFormat::Float32 => (FLAG_FLOAT | FLAG_PACKED, 32, 8),
+        };
+        AudioStreamBasicDescription {
+            mSampleRate: rate,
+            mFormatID: LPCM,
+            mFormatFlags: flags,
+            mBytesPerPacket: bpf,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bpf,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: bits,
+            mReserved: 0,
+        }
+    }
+
     /// Output to one specific CoreAudio device through Apple's HAL output unit, bound to that
     /// device by ID. Unlike a "default output" unit it never follows the system default
-    /// elsewhere, and it plays while the device is held exclusively (hog mode). The unit converts
-    /// VELIQ's 32-bit float stereo to whatever the device takes.
+    /// elsewhere, and it plays while the device is held exclusively (hog mode). Negotiates
+    /// 32-bit integer, 64-bit float, or 32-bit float stereo matching the hardware.
     pub struct HalStream {
         unit: AudioUnit,
         ctx: *mut HalCtx,
         stats: std::sync::Arc<super::IoStats>,
+        format: StreamSampleFormat,
     }
 
     // The raw pointers are only used by the render callback (while running) and by Drop (after stopping).
     unsafe impl Send for HalStream {}
 
     struct HalCtx {
-        render: Box<dyn FnMut(&mut [f32]) + Send>,
+        render: Box<dyn FnMut(&mut [f64]) + Send>,
         stats: std::sync::Arc<super::IoStats>,
+        format: StreamSampleFormat,
+        scratch: Vec<f64>,
     }
 
     const MAX_FRAMES: usize = 16_384;
@@ -908,18 +969,69 @@ mod mac {
                 Relaxed,
             );
         }
-        // We asked for one interleaved stereo float buffer.
-        let n = (bufs[0].mDataByteSize as usize / 4).min(frames * 2);
-        let out = std::slice::from_raw_parts_mut(bufs[0].mData as *mut f32, n);
+        let elem_bytes = if ctx.format == StreamSampleFormat::Float64 {
+            8
+        } else {
+            4
+        };
+        let n = (bufs[0].mDataByteSize as usize / elem_bytes)
+            .min(frames * 2)
+            .min(ctx.scratch.len());
+        let out = &mut ctx.scratch[..n];
         let render = &mut ctx.render;
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(out))).is_err() {
             out.fill(0.0);
         }
         {
             use std::sync::atomic::Ordering::Relaxed;
-            let pk = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let pk = out.iter().fold(0.0f64, |m, v| m.max(v.abs())) as f32;
             if pk > f32::from_bits(ctx.stats.peak.load(Relaxed)) {
                 ctx.stats.peak.store(pk.to_bits(), Relaxed);
+            }
+        }
+        let dst = bufs[0].mData as *mut u8;
+        match ctx.format {
+            StreamSampleFormat::Int32 => {
+                let ptr = dst as *mut i32;
+                if (ptr as usize) % std::mem::align_of::<i32>() == 0 {
+                    let slice = std::slice::from_raw_parts_mut(ptr, n);
+                    for (d, &x) in slice.iter_mut().zip(out.iter()) {
+                        *d = (x * 2_147_483_648.0)
+                            .round()
+                            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                    }
+                } else {
+                    for (i, &x) in out.iter().enumerate() {
+                        let s = (x * 2_147_483_648.0)
+                            .round()
+                            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                        std::ptr::write_unaligned(ptr.add(i), s);
+                    }
+                }
+            }
+            StreamSampleFormat::Float64 => {
+                let ptr = dst as *mut f64;
+                if (ptr as usize) % std::mem::align_of::<f64>() == 0 {
+                    let slice = std::slice::from_raw_parts_mut(ptr, n);
+                    slice.copy_from_slice(out);
+                } else {
+                    for (i, &x) in out.iter().enumerate() {
+                        std::ptr::write_unaligned(ptr.add(i), x);
+                    }
+                }
+            }
+            StreamSampleFormat::Float32 => {
+                let ptr = dst as *mut f32;
+                if (ptr as usize) % std::mem::align_of::<f32>() == 0 {
+                    let slice = std::slice::from_raw_parts_mut(ptr, n);
+                    for (d, &x) in slice.iter_mut().zip(out.iter()) {
+                        *d = x as f32;
+                    }
+                } else {
+                    for (i, &x) in out.iter().enumerate() {
+                        std::ptr::write_unaligned(ptr.add(i), x as f32);
+                    }
+                }
             }
         }
         0
@@ -939,14 +1051,13 @@ mod mac {
     }
 
     impl HalStream {
-        /// Start playing `render` (interleaved stereo f32) on device `name`, which should already
-        /// run at `rate`. Returns the stream and whether `frames` was accepted as the buffer.
-        /// One attempt, no retries (diagnostics).
+        /// Start playing `render` (interleaved stereo f64) on device `name`, which should already
+        /// run at `rate`. One attempt, no retries (diagnostics).
         pub fn start_once(
             name: &str,
             rate: f64,
             frames: u32,
-            render: Box<dyn FnMut(&mut [f32]) + Send>,
+            render: Box<dyn FnMut(&mut [f64]) + Send>,
         ) -> Result<HalStream, String> {
             Self::start_tries(name, rate, frames, render, 1).map(|(s, _)| s)
         }
@@ -955,7 +1066,7 @@ mod mac {
             name: &str,
             rate: f64,
             frames: u32,
-            render: Box<dyn FnMut(&mut [f32]) + Send>,
+            render: Box<dyn FnMut(&mut [f64]) + Send>,
         ) -> Result<(HalStream, bool), String> {
             Self::start_tries(name, rate, frames, render, 30)
         }
@@ -964,7 +1075,7 @@ mod mac {
             name: &str,
             rate: f64,
             frames: u32,
-            render: Box<dyn FnMut(&mut [f32]) + Send>,
+            render: Box<dyn FnMut(&mut [f64]) + Send>,
             max_tries: u32,
         ) -> Result<(HalStream, bool), String> {
             let dev = find(name).ok_or_else(|| format!("output device “{name}” not found"))?;
@@ -985,85 +1096,109 @@ mod mac {
             if comp.is_null() {
                 return Err("Apple's HAL output unit is not available".into());
             }
-            let mut unit: AudioUnit = std::ptr::null_mut();
-            let st = unsafe { AudioComponentInstanceNew(comp, &mut unit) };
-            if st != 0 || unit.is_null() {
-                return Err(format!(
-                    "could not create an output unit (CoreAudio error {st})"
-                ));
-            }
-            let fail = |unit: AudioUnit, what: &str, st: OSStatus| -> String {
-                unsafe { AudioComponentInstanceDispose(unit) };
-                format!("could not {what} “{name}” (CoreAudio error {st})")
+            let phys_float = first_output_stream(dev)
+                .and_then(|st| get::<AudioStreamBasicDescription>(st, PHYS_FORMAT, GLOBAL))
+                .is_some_and(|f| f.mFormatFlags & FLAG_FLOAT != 0);
+            let candidates: &[StreamSampleFormat] = if phys_float {
+                &[StreamSampleFormat::Float64, StreamSampleFormat::Float32]
+            } else {
+                &[
+                    StreamSampleFormat::Int32,
+                    StreamSampleFormat::Float64,
+                    StreamSampleFormat::Float32,
+                ]
             };
-            let st = au_set(unit, AU_CURRENT_DEVICE, SCOPE_GLOBAL, &dev);
-            if st != 0 {
-                return Err(fail(unit, "bind to", st));
-            }
-            let fmt = AudioStreamBasicDescription {
-                mSampleRate: rate,
-                mFormatID: LPCM,
-                mFormatFlags: FLAG_FLOAT | 8, // float, packed, interleaved
-                mBytesPerPacket: 8,
-                mFramesPerPacket: 1,
-                mBytesPerFrame: 8,
-                mChannelsPerFrame: 2,
-                mBitsPerChannel: 32,
-                mReserved: 0,
-            };
-            let st = au_set(unit, AU_STREAM_FORMAT, SCOPE_INPUT, &fmt);
-            if st != 0 {
-                return Err(fail(unit, "set 32-bit float stereo on", st));
-            }
-            let max = MAX_FRAMES as u32;
-            let _ = au_set(unit, AU_MAX_FRAMES, SCOPE_GLOBAL, &max);
-            let stats = std::sync::Arc::new(super::IoStats::default());
-            let ctx = Box::into_raw(Box::new(HalCtx {
-                render,
-                stats: stats.clone(),
-            }));
-            let cb = AURenderCallbackStruct {
-                inputProc: Some(render_cb),
-                inputProcRefCon: ctx as *mut c_void,
-            };
-            let st = au_set(unit, AU_RENDER_CALLBACK, SCOPE_INPUT, &cb);
-            if st != 0 {
-                drop(unsafe { Box::from_raw(ctx) });
-                return Err(fail(unit, "attach to", st));
-            }
-            // Right after a rate or format change the device may still be reconfiguring: retry.
-            let mut st = unsafe { AudioUnitInitialize(unit) };
-            if st == 0 {
-                st = unsafe { AudioOutputUnitStart(unit) };
-            }
-            let mut tries = 1;
-            while st != 0 && tries < max_tries {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                unsafe { AudioUnitUninitialize(unit) };
-                st = unsafe { AudioUnitInitialize(unit) };
-                if st == 0 {
-                    st = unsafe { AudioOutputUnitStart(unit) };
+
+            let mut opt_render = Some(render);
+            let mut last_err = String::new();
+            for attempt in 0..max_tries {
+                for &fmt in candidates {
+                    let mut unit: AudioUnit = std::ptr::null_mut();
+                    let st = unsafe { AudioComponentInstanceNew(comp, &mut unit) };
+                    if st != 0 || unit.is_null() {
+                        last_err = format!(
+                            "could not create an output unit (CoreAudio error {st})"
+                        );
+                        continue;
+                    }
+                    let st = au_set(unit, AU_CURRENT_DEVICE, SCOPE_GLOBAL, &dev);
+                    if st != 0 {
+                        unsafe { AudioComponentInstanceDispose(unit) };
+                        last_err = format!("could not bind to “{name}” (CoreAudio error {st})");
+                        continue;
+                    }
+                    let st = au_set(unit, AU_STREAM_FORMAT, SCOPE_INPUT, &asbd(fmt, rate));
+                    if st != 0 {
+                        unsafe { AudioComponentInstanceDispose(unit) };
+                        last_err = format!(
+                            "could not set {} stereo on “{name}” (CoreAudio error {st})",
+                            fmt.label()
+                        );
+                        continue;
+                    }
+                    let max = MAX_FRAMES as u32;
+                    let _ = au_set(unit, AU_MAX_FRAMES, SCOPE_GLOBAL, &max);
+                    let stats = std::sync::Arc::new(super::IoStats::default());
+                    let ctx = Box::into_raw(Box::new(HalCtx {
+                        render: opt_render.take().expect("render closure"),
+                        stats: stats.clone(),
+                        format: fmt,
+                        scratch: vec![0.0f64; MAX_FRAMES * 2],
+                    }));
+                    let cb = AURenderCallbackStruct {
+                        inputProc: Some(render_cb),
+                        inputProcRefCon: ctx as *mut c_void,
+                    };
+                    let st = au_set(unit, AU_RENDER_CALLBACK, SCOPE_INPUT, &cb);
+                    if st != 0 {
+                        unsafe { AudioComponentInstanceDispose(unit) };
+                        opt_render = Some(unsafe { Box::from_raw(ctx) }.render);
+                        last_err = format!("could not attach to “{name}” (CoreAudio error {st})");
+                        continue;
+                    }
+                    let mut st = unsafe { AudioUnitInitialize(unit) };
+                    if st == 0 {
+                        st = unsafe { AudioOutputUnitStart(unit) };
+                    }
+                    if st == 0 {
+                        if attempt > 0 {
+                            super::trace(format!(
+                                "“{name}” started after {} attempts as {} (device alive {:?}, running somewhere {:?}, hog pid {:?})",
+                                attempt + 1,
+                                fmt.label(),
+                                get::<u32>(dev, fourcc(b"livn"), GLOBAL),
+                                get::<u32>(dev, fourcc(b"gone"), GLOBAL),
+                                get::<i32>(dev, HOG, GLOBAL)
+                            ));
+                        } else {
+                            super::trace(format!(
+                                "“{name}” HAL stream format: {} at {rate} Hz",
+                                fmt.label()
+                            ));
+                        }
+                        return Ok((HalStream { unit, ctx, stats, format: fmt }, fixed));
+                    }
+                    unsafe {
+                        AudioOutputUnitStop(unit);
+                        AudioUnitUninitialize(unit);
+                        AudioComponentInstanceDispose(unit);
+                    }
+                    opt_render = Some(unsafe { Box::from_raw(ctx) }.render);
+                    last_err = format!("could not start “{name}” (CoreAudio error {st})");
                 }
-                tries += 1;
+                if attempt + 1 < max_tries {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
             }
-            if tries > 1 {
-                super::trace(format!(
-                    "“{name}” started after {tries} attempts (status {st}; device alive {:?}, running somewhere {:?}, hog pid {:?})",
-                    get::<u32>(dev, fourcc(b"livn"), GLOBAL),
-                    get::<u32>(dev, fourcc(b"gone"), GLOBAL),
-                    get::<i32>(dev, HOG, GLOBAL)
-                ));
-            }
-            if st != 0 {
-                unsafe { AudioUnitUninitialize(unit) };
-                drop(unsafe { Box::from_raw(ctx) });
-                return Err(fail(unit, "start", st));
-            }
-            Ok((HalStream { unit, ctx, stats }, fixed))
+            Err(last_err)
         }
 
         pub fn stats(&self) -> std::sync::Arc<super::IoStats> {
             self.stats.clone()
+        }
+
+        pub fn stream_format(&self) -> StreamSampleFormat {
+            self.format
         }
     }
 
