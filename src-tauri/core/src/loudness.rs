@@ -65,19 +65,6 @@ fn k_weighting(fs: f64) -> (Bq, Bq) {
     (shelf, hp)
 }
 
-fn filter_in_place(x: &mut [f64], f: Bq) {
-    let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
-    for v in x.iter_mut() {
-        let xi = *v;
-        let yi = f.b0 * xi + f.b1 * x1 + f.b2 * x2 - f.a1 * y1 - f.a2 * y2;
-        x2 = x1;
-        x1 = xi;
-        y2 = y1;
-        y1 = yi;
-        *v = yi;
-    }
-}
-
 fn channel_weight(i: usize, channels: usize) -> f64 {
     if channels == 6 {
         [1.0, 1.0, 1.0, 0.0, 1.41, 1.41][i]
@@ -86,49 +73,52 @@ fn channel_weight(i: usize, channels: usize) -> f64 {
     }
 }
 
-fn weighted_f64(channels_in: &[&[f64]], fs: f64) -> Vec<Vec<f64>> {
-    let (shelf, hp) = k_weighting(fs);
-    channels_in
-        .iter()
-        .map(|ch| {
-            let mut x = ch.to_vec();
-            filter_in_place(&mut x, shelf);
-            filter_in_place(&mut x, hp);
-            x
-        })
-        .collect()
-}
-
-fn block_powers(w: &[Vec<f64>], fs: f64, block_sec: f64, overlap: f64) -> Vec<f64> {
-    let channels = w.len();
-    let block = (block_sec * fs).round() as usize;
-    let step = ((block as f64 * (1.0 - overlap)).round() as usize).max(1);
-    let len = w.first().map_or(0, |c| c.len());
-    if len < block || block == 0 {
-        return Vec::new();
+/// Keep only the longest window of weighted frame powers, plus one value per
+/// completed analysis block for gating and percentiles.
+fn block_powers(channels: &[&[f64]], fs: f64, include_range: bool) -> (Vec<f64>, Vec<f64>) {
+    let length = channels.first().map_or(0, |channel| channel.len());
+    let integrated_frames = (0.4 * fs).round() as usize;
+    if integrated_frames == 0 || length < integrated_frames {
+        return (Vec::new(), Vec::new());
     }
-    let count = (len - block) / step + 1;
-    let prefix: Vec<Vec<f64>> = w
-        .iter()
-        .map(|ch| {
-            let mut p = vec![0.0; ch.len() + 1];
-            for i in 0..ch.len() {
-                p[i + 1] = p[i] + ch[i] * ch[i];
+
+    let range_frames = (3.0 * fs).round() as usize;
+    let include_range = include_range && length >= range_frames;
+    let capacity = if include_range { range_frames } else { integrated_frames };
+    let integrated_step = ((integrated_frames as f64 * 0.25).round() as usize).max(1);
+    let range_step = ((range_frames as f64 * (0.1 / 3.0)).round() as usize).max(1);
+    let mut integrated = Vec::with_capacity((length - integrated_frames) / integrated_step + 1);
+    let mut range = Vec::new();
+    let mut next_integrated = integrated_frames;
+    let mut next_range = range_frames;
+    let mut history = vec![0.0; capacity];
+    let mut filters: Vec<_> = (0..channels.len()).map(|_| KWeightingFilter::new(fs)).collect();
+    let weights: Vec<_> = (0..channels.len()).map(|i| channel_weight(i, channels.len())).collect();
+    let (mut short_sum, mut long_sum) = (0.0, 0.0);
+    for index in 0..length {
+        let power = channels.iter().zip(&mut filters).zip(&weights).map(|((channel, filter), weight)| {
+            let weighted = filter.tick(channel[index]);
+            weight * weighted * weighted
+        }).sum::<f64>();
+        let slot = index % capacity;
+        if index >= integrated_frames {
+            short_sum -= history[(index - integrated_frames) % capacity];
+        }
+        short_sum += power;
+        if include_range {
+            long_sum += power - history[slot];
+            if index + 1 == next_range {
+                range.push(long_sum.max(0.0) / range_frames as f64);
+                next_range += range_step;
             }
-            p
-        })
-        .collect();
-    (0..count)
-        .map(|j| {
-            let s = j * step;
-            (0..channels)
-                .map(|c| {
-                    channel_weight(c, channels)
-                        * ((prefix[c][s + block] - prefix[c][s]) / block as f64)
-                })
-                .sum()
-        })
-        .collect()
+        }
+        history[slot] = power;
+        if index + 1 == next_integrated {
+            integrated.push(short_sum.max(0.0) / integrated_frames as f64);
+            next_integrated += integrated_step;
+        }
+    }
+    (integrated, range)
 }
 
 fn lufs(power: f64) -> f64 {
@@ -178,15 +168,14 @@ pub fn analyze_loudness_f64(channels_in: &[&[f64]], fs: f64) -> LoudnessReport {
 pub fn analyze_with_peak_f64(channels_in: &[&[f64]], fs: f64, measured_peak: Option<f64>) -> LoudnessReport {
     let channels = channels_in.len();
     let length = channels_in.first().map_or(0, |c| c.len());
-    let w = weighted_f64(channels_in, fs);
-    let gated = gated_mean_power(&block_powers(&w, fs, 0.4, 0.75), -10.0);
+    let (integrated, p3) = block_powers(channels_in, fs, true);
+    let gated = gated_mean_power(&integrated, -10.0);
     let integrated_lufs = if gated > 0.0 {
         lufs(gated)
     } else {
         f64::NEG_INFINITY
     };
 
-    let p3 = block_powers(&w, fs, 3.0, 1.0 - 0.1 / 3.0);
     let abs_lra: Vec<f64> = p3.iter().copied().filter(|&p| lufs(p) > -70.0).collect();
     let mut loudness_range_lu = 0.0;
     if abs_lra.len() > 1 {
@@ -241,8 +230,8 @@ pub fn quick_scan(channels_in: &[&[f32]], fs: f64) -> QuickScan {
 /// Fast pre-playback scan on 64-bit float PCM.
 pub fn quick_scan_f64(channels_in: &[&[f64]], fs: f64) -> QuickScan {
     let length = channels_in.first().map_or(0, |c| c.len());
-    let w = weighted_f64(channels_in, fs);
-    let gated = gated_mean_power(&block_powers(&w, fs, 0.4, 0.75), -10.0);
+    let (integrated, _) = block_powers(channels_in, fs, false);
+    let gated = gated_mean_power(&integrated, -10.0);
     let (mut peak, mut clipped, mut events) = (0.0f64, 0u64, 0u64);
     let mut true_peak = 0.0f64;
     const FULL: f64 = 0.9999;

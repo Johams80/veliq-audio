@@ -15,6 +15,7 @@ const calls: Call[] = [];
 const handlers = new Map<string, (e: { payload: unknown }) => void>();
 
 const info = (over: Partial<NativeOutputInfo> = {}): NativeOutputInfo => ({
+  trackId: 0,
   platform: 'macos',
   deviceName: 'MacBook Pro Speakers',
   followDefault: true,
@@ -47,11 +48,14 @@ const info = (over: Partial<NativeOutputInfo> = {}): NativeOutputInfo => ({
 
 let current = info();
 let preloadQueued = true;
+let loadGeneration = 0;
+let commitLoad: ((generation: number) => Promise<void>) | undefined;
 const fake = {
   core: {
     invoke: async (cmd: string, args?: unknown, options?: { headers?: Record<string, string> }) => {
       calls.push({ cmd, args, headers: options?.headers });
       if (cmd === 'set_output' || cmd === 'native_info') return current;
+      if (cmd === 'begin_load') return ++loadGeneration;
       if (cmd === 'preload_track') {
         if (!preloadQueued) return { queued: false, track: null };
         return {
@@ -67,11 +71,12 @@ const fake = {
             scan: { truePeakDbtp: -1.5, integratedLufs: -15.0, samplePeakDbfs: -1.6, clippedSamples: 0, clipEvents: 0, durationSec: 2 },
             waveform: [[-0.5, 0.5], [-0.4, 0.4]],
             waveformBuckets: 1,
-            output: { ...current, streamRate: 96000, deviceRate: 96000, sourceRate: 96000 },
+            output: { ...current, trackId: Number(options?.headers?.['x-track-id']), streamRate: 96000, deviceRate: 96000, sourceRate: 96000 },
           },
         };
       }
-      if (cmd === 'load_track')
+      if (cmd === 'load_track') {
+        await commitLoad?.(Number(options?.headers?.['x-load-generation']));
         return {
           trackId: Number(options?.headers?.['x-track-id']),
           sampleRate: 96000,
@@ -86,8 +91,9 @@ const fake = {
             [-0.4, 0.4],
           ],
           waveformBuckets: 1,
-          output: { ...current, streamRate: 96000, deviceRate: 96000, sourceRate: 96000 },
+          output: { ...current, trackId: Number(options?.headers?.['x-track-id']), streamRate: 96000, deviceRate: 96000, sourceRate: 96000 },
         };
+      }
       return null;
     },
   },
@@ -137,6 +143,7 @@ describe('TauriNativeAdapter (mock bridge)', () => {
     expect(load.args).toBeInstanceOf(Uint8Array);
     expect(load.headers?.['x-ext']).toBe('flac');
     expect(load.headers?.['x-buckets']).toBe('4096');
+    expect(load.headers?.['x-load-generation']).toBe(String(loadGeneration));
     expect(t.decodedRate).toBe(96000);
     expect(t.contextRate).toBe(96000);
     expect(t.resampledOnDecode).toBe(false);
@@ -183,7 +190,7 @@ describe('TauriNativeAdapter (mock bridge)', () => {
       position: 22050,
       playing: true,
       ended: 1,
-      gaplessAdvanced: 0,
+      gaplessTrackId: null,
       latencySamples: 78,
       overruns: 0,
       worstCallbackRatio: 0.12,
@@ -222,7 +229,7 @@ describe('TauriNativeAdapter (mock bridge)', () => {
     const next = await a.preloadNext(wavFile());
     expect(next).not.toBeNull();
     expect(next?.scan?.integratedLufs).toBe(-15.0);
-    a.setQueuedNormalizeGains(-2.5, -1.5);
+    expect(calls.some(({ args }) => (args as { cmd?: { type?: string } } | undefined)?.cmd?.type === 'queuedGain')).toBe(false);
     // Full analysis arrives before the gapless boundary; should be buffered until gaplessAdvanced.
     const gotAnalysis: number[] = [];
     const gotGapless: number[] = [];
@@ -241,36 +248,41 @@ describe('TauriNativeAdapter (mock bridge)', () => {
       durationSec: 2,
     });
     expect(gotAnalysis).toEqual([]);
-    emit('veliq://telemetry', {
+    const tick = (gaplessTrackId: number) => emit('veliq://telemetry', {
       meter: [0, 0, 0, 0, 0, 0, 1, 128],
       spectrum: null,
       position: 128,
       playing: true,
       ended: 0,
-      gaplessAdvanced: 1,
+      gaplessTrackId,
       latencySamples: null,
       overruns: 0,
       worstCallbackRatio: 0,
     });
+    tick(next!.id);
+    expect(gotGapless).toEqual([]);
+    a.setQueuedNormalizeGains(-2.5, -1.5);
+    tick(next!.id + 1);
+    expect(gotGapless).toEqual([]);
+    tick(next!.id);
     expect(gotGapless).toEqual([next!.id]);
     expect(gotAnalysis).toEqual([next!.id]);
     const cmds = calls.filter((c) => c.cmd === 'engine_cmd').map((c) => (c.args as { cmd: unknown }).cmd);
-    expect(cmds).toContainEqual({ type: 'queuedGain', gainDb: -2.5, rawGainDb: -1.5 });
+    expect(cmds).toContainEqual({ type: 'queuedGain', trackId: next!.id, gainDb: -2.5, rawGainDb: -1.5 });
 
     preloadQueued = false;
     expect(await a.preloadNext(wavFile())).toBeNull();
     preloadQueued = true;
     a.clearQueued();
-    expect(calls.filter((c) => c.cmd === 'engine_cmd').map((c) => (c.args as { cmd: unknown }).cmd)).toContainEqual({ type: 'clearNext' });
+    expect(calls.filter((c) => c.cmd === 'engine_cmd').map((c) => (c.args as { cmd: unknown }).cmd)).toContainEqual({ type: 'clearNext', generation: loadGeneration, throughTrackId: next!.id + 1 });
   });
 });
 
 describe('Hardware volume (one volume control)', () => {
-  it('the knob drives the device volume and the digital path stays at unity', async () => {
+  it('routes hardware volume and mute through the native output', async () => {
     current = info({ hwVolume: { db: -12, minDb: -63.5, maxDb: 0, muted: false } });
     const a = await adapter();
     calls.length = 0;
-    // fresh adapter saw a hardware volume on open: digital volume goes to unity
     a.setVolumeDb(-6);
     a.setVolumeDb(-Infinity);
     const hw = calls.filter((c) => c.cmd === 'set_hw_volume').map((c) => c.args);
@@ -279,13 +291,12 @@ describe('Hardware volume (one volume control)', () => {
     current = info();
   });
 
-  it('without a hardware control the knob is a digital gain (muted sends silence, not null)', async () => {
+  it('lets the native output apply the digital fallback on devices without hardware volume', async () => {
     current = info();
     const a = await adapter();
     calls.length = 0;
     a.setVolumeDb(-Infinity);
-    const cmds = calls.filter((c) => c.cmd === 'engine_cmd').map((c) => (c.args as { cmd: unknown }).cmd);
-    expect(cmds).toEqual([{ type: 'volume', db: -1000 }]);
+    expect(calls).toEqual([{ cmd: 'set_hw_volume', args: { db: null }, headers: undefined }]);
   });
 });
 
@@ -349,4 +360,33 @@ describe('IPC contract with the Rust engine', () => {
     const tsFields = [...tBody.matchAll(/^\s+([a-zA-Z]+):/gm)].map((m) => m[1]);
     expect(new Set(tsFields)).toEqual(new Set(rustFields));
   });
+});
+
+
+it('supersedes a native load before the replacement finishes reading its file', async () => {
+  const a = await adapter();
+  let unblock!: () => void;
+  let entered!: () => void;
+  const firstInFlight = new Promise<void>(resolve => { entered = resolve; });
+  let firstGeneration: number | undefined;
+  let renderedGeneration: number | undefined;
+  commitLoad = async generation => {
+    if (firstGeneration === undefined) {
+      firstGeneration = generation;
+      await new Promise<void>(resolve => { unblock = resolve; entered(); });
+    }
+    if (generation !== loadGeneration) throw new Error('load superseded');
+    renderedGeneration = generation;
+  };
+  try {
+    const first = a.load(wavFile()).catch(error => error);
+    await firstInFlight;
+    await a.load(wavFile());
+    unblock();
+    expect((await first).message).toContain('superseded');
+    expect(renderedGeneration).toBe(loadGeneration);
+    expect(renderedGeneration).toBeGreaterThan(firstGeneration!);
+  } finally {
+    commitLoad = undefined;
+  }
 });

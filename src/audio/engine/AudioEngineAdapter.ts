@@ -22,6 +22,8 @@ export interface LoadedTrackInfo {
   sourceChannels: number;
   /** Pre-playback scan (loudness, sample peak, clipping); null if it could not run in time. */
   scan: QuickScan | null;
+  /** Measured peak of resampled PCM when a native gapless transition needs rate conversion. */
+  playbackPeakDbtp?: number | null;
 }
 
 export interface AnalysisResult {
@@ -83,7 +85,7 @@ export interface AudioEngineAdapter {
   load(file: File, opts?: LoadOptions): Promise<LoadedTrackInfo>;
   /** Pre-decode and queue the next track for sample-exact gapless playback; returns null when the stream must reopen. */
   preloadNext?(file: File): Promise<LoadedTrackInfo | null>;
-  /** Set normalization gains for the already-queued next track before the gapless boundary arrives. */
+  /** Set the next track’s normalization gains and arm its handoff if required by the adapter. */
   setQueuedNormalizeGains?(gainDb: number, rawGainDb: number): void;
   /** Drop any pre-queued next track. */
   clearQueued?(): void;

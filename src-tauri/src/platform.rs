@@ -631,10 +631,7 @@ mod mac {
                 )
             }
         };
-        if db.is_some() && can_mute {
-            set_el::<u32>(id, &mute_addr, 0);
-        }
-        ok
+        ok && (db.is_none() || !can_mute || set_el::<u32>(id, &mute_addr, 0))
     }
 
     pub fn device_present(name: &str) -> bool {

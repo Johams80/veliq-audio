@@ -22,7 +22,7 @@ pub struct Shared {
     pub position: usize,
     pub playing: bool,
     pub ended: u32,
-    pub gapless_advanced: u32,
+    pub gapless_track_id: Option<u64>,
     pub latency: Option<usize>,
     /// Callbacks that took longer than their buffer's real time (would be heard as a dropout).
     pub overruns: u32,
@@ -44,7 +44,7 @@ impl Default for Shared {
             position: 0,
             playing: false,
             ended: 0,
-            gapless_advanced: 0,
+            gapless_track_id: None,
             latency: None,
             overruns: 0,
             worst_callback_ratio: 0.0,
@@ -72,7 +72,7 @@ impl Shared {
         self.position = position;
         self.playing = playing;
         self.ended = 0;
-        self.gapless_advanced = 0;
+        self.gapless_track_id = None;
         self.latency = None;
         self.overruns = 0;
         self.worst_callback_ratio = 0.0;
@@ -87,6 +87,7 @@ pub type SharedTelemetry = Arc<Mutex<Shared>>;
 pub struct CallbackSink {
     shared: SharedTelemetry,
     local: Shared,
+    pub queued_track_id: Option<u64>,
 }
 
 impl CallbackSink {
@@ -94,6 +95,7 @@ impl CallbackSink {
         CallbackSink {
             shared,
             local: Shared::default(),
+            queued_track_id: None,
         }
     }
 
@@ -133,7 +135,9 @@ impl CallbackSink {
             s.position = l.position;
             s.playing = l.playing;
             s.ended += l.ended;
-            s.gapless_advanced += l.gapless_advanced;
+            if let Some(track_id) = l.gapless_track_id.take() {
+                s.gapless_track_id = Some(track_id);
+            }
             if l.latency.is_some() {
                 s.latency = l.latency;
             }
@@ -147,7 +151,6 @@ impl CallbackSink {
             l.min_gain = 1.0;
             l.column_fresh = false;
             l.ended = 0;
-            l.gapless_advanced = 0;
             l.latency = None;
             l.overruns = 0;
             l.worst_callback_ratio = 0.0;
@@ -192,6 +195,6 @@ impl Sink for CallbackSink {
     }
 
     fn gapless_advanced(&mut self) {
-        self.local.gapless_advanced += 1;
+        self.local.gapless_track_id = self.queued_track_id.take();
     }
 }

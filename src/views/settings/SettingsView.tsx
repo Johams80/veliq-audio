@@ -1,7 +1,7 @@
 import { useEffect, type CSSProperties } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { APP_CONFIG, type FftSize, type KnobFinish, type RouteProfileId } from '../../config/app.config';
-import { THEME_DEFAULTS } from '../../config/theme';
+import { THEMES, type ThemeId } from '../../config/theme';
 import { samplesToMs } from '../../audio/engine/latency';
 import type { CapabilityGroup } from '../../audio/capabilities';
 import { KnobSwatch } from '../../components/hardware/HardwareKnob';
@@ -536,8 +536,10 @@ function AppearancePanel() {
   const ui = useUiStore(
     useShallow((st) => ({
       theme: st.theme,
+      themeId: st.themeId,
       themeNotice: st.themeNotice,
       setAccent: st.setAccent,
+      setTheme: st.setTheme,
       resetTheme: st.resetTheme,
       knobFinish: st.knobFinish,
       setKnobFinish: st.setKnobFinish,
@@ -546,19 +548,32 @@ function AppearancePanel() {
   );
   return (
     <div className="grid-2">
-      <section className="panel">
-        <h3>Accent colours</h3>
+      <section className="panel appearance__themes">
+        <div className="appearance__heading">
+          <div><h3>Color themes</h3><p className="small muted">Choose a palette, then fine-tune its accents below.</p></div>
+          <span className="appearance__count">{Object.keys(THEMES).length} palettes</span>
+        </div>
+        <div className="theme-grid" role="radiogroup" aria-label="Color theme">
+          {(Object.entries(THEMES) as [ThemeId, typeof THEMES[ThemeId]][]).map(([id, preset]) => (
+            <button key={id} type="button" role="radio" aria-checked={ui.themeId === id} className={`theme-card${ui.themeId === id ? ' is-on' : ''}`} onClick={() => ui.setTheme(id)}>
+              <span className="theme-card__preview" style={{ '--swatch-bg': preset.tokens.bgBase, '--swatch-panel': preset.tokens.bgElevated, '--swatch-primary': preset.tokens.accentPrimary, '--swatch-secondary': preset.tokens.accentSecondary } as React.CSSProperties} aria-hidden="true"><i /><b /><em /></span>
+              <span className="theme-card__meta"><strong>{preset.name}</strong><small>{preset.mood}</small></span>
+              <span className="theme-card__check" aria-hidden="true">{ui.themeId === id ? '✓' : ''}</span>
+            </button>
+          ))}
+        </div>
+      </section>
+      <section className="panel appearance__accents">
+        <h3>Accent colors</h3>
+        <p className="small muted">Your custom accents update highlights, controls, meters, and visualizer details throughout VELIQ.</p>
         {(['accentPrimary', 'accentSecondary'] as const).map((k) => (
           <label key={k} className="field field--color">
-            <span>{k === 'accentPrimary' ? 'Primary accent' : 'Secondary accent'}</span>
+            <span className="accent-label"><i className={`accent-label__dot accent-label__dot--${k}`} />{k === 'accentPrimary' ? 'Primary' : 'Secondary'}</span>
             <input type="color" value={ui.theme[k].toLowerCase()} onChange={(e) => ui.setAccent(k, e.target.value)} />
             <span className="mono">{ui.theme[k]}</span>
           </label>
         ))}
-        {ui.themeNotice && <p className="small notice">{ui.themeNotice}</p>}
-        <button type="button" className="btn" onClick={ui.resetTheme}>
-          Reset to Cyan / Violet ({THEME_DEFAULTS.accentPrimary} / {THEME_DEFAULTS.accentSecondary})
-        </button>
+        <div className="appearance__footer">{ui.themeNotice && <p className="small notice">{ui.themeNotice}</p>}<button type="button" className="btn btn--small" onClick={ui.resetTheme}>Reset appearance</button></div>
       </section>
       <section className="panel">
         <h3>Knob finish</h3>

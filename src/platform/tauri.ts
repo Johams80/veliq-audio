@@ -18,6 +18,7 @@ export interface NativeDevice {
 
 /** What the native output reports about itself (mirrors OutputInfo in src-tauri/src/output.rs). */
 export interface NativeOutputInfo {
+  trackId: number;
   platform: string;
   deviceName: string;
   followDefault: boolean;

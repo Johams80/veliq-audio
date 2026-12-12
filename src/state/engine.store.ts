@@ -750,7 +750,8 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       const r = computeTrackStaging(
         st,
         staging.sourceLufs,
-        native && (native.converted || native.upsampled) ? native.playbackPeakDbtp : staging.truePeakDbtp,
+        native && native.trackId === track?.id && (native.converted || native.upsampled)
+          ? native.playbackPeakDbtp : track?.playbackPeakDbtp ?? staging.truePeakDbtp,
       );
       const engine = getEngine();
       engine.setNormalizeGainDb(r.gainDb);
@@ -759,7 +760,7 @@ export const useEngineStore = create<EngineState>()((set, get) => {
         const qr = computeTrackStaging(
           st,
           preloadedNext.info.scan?.integratedLufs ?? null,
-          preloadedNext.info.scan?.truePeakDbtp ?? null,
+          preloadedNext.info.playbackPeakDbtp ?? preloadedNext.info.scan?.truePeakDbtp ?? null,
         );
         engine.setQueuedNormalizeGains?.(qr.gainDb, qr.rawGainDb);
       }
@@ -812,12 +813,13 @@ let transitionTimer: ReturnType<typeof setInterval> | null = null;
 let crossfadedFrom: number | null = null;
 let plannedNext: { fromTrackId: number; itemId: string } | null = null;
 let preloadedNext: { fromTrackId: number; itemId: string; info: LoadedTrackInfo | null } | null = null;
-let preloadInFlightKey: string | null = null;
+let preloadInFlight: { key: string } | null = null;
+const queuedLibraryIds = new WeakMap<LoadedTrackInfo, string>();
 
 function clearTransitionPlan(clearEngine = true): void {
   plannedNext = null;
   preloadedNext = null;
-  preloadInFlightKey = null;
+  preloadInFlight = null;
   if (clearEngine) getEngine().clearQueued?.();
 }
 
@@ -846,13 +848,13 @@ function startTransitionWatcher(): void {
     const track = st.track;
     if (!track || st.status !== 'playing' || st.loop.enabled) return;
     if (!lib.autoAdvance && lib.repeat !== 'one') {
-      if (preloadedNext || preloadInFlightKey) clearTransitionPlan(true);
+      if (preloadedNext || preloadInFlight) clearTransitionPlan(true);
       return;
     }
 
     const remaining = track.durationSec - currentSeconds();
     if (lib.crossfadeSec > 0) {
-      if (preloadedNext || preloadInFlightKey) clearTransitionPlan(true);
+      if (preloadedNext || preloadInFlight) clearTransitionPlan(true);
       if (crossfadeInFlight || crossfadedFrom === track.id || lib.repeat === 'one') return;
       const fade = Math.min(lib.crossfadeSec, track.durationSec / 3);
       if (fade < 0.5 || remaining > fade + loadLeadSec || remaining <= 0.3) return;
@@ -877,17 +879,15 @@ function startTransitionWatcher(): void {
     const next = pickNextItem(track.id, lib);
     if (!next) return;
     const key = `${track.id}:${next.id}`;
-    if (preloadInFlightKey === key) return;
-    preloadInFlightKey = key;
+    if (preloadInFlight?.key === key) return;
+    const request = { key };
+    preloadInFlight = request;
     const startedAt = Date.now();
     void engine
       .preloadNext(next.file)
       .then((info) => {
-        if (preloadInFlightKey !== key) {
-          if (info) engine.clearQueued?.();
-          return;
-        }
-        preloadInFlightKey = null;
+        if (preloadInFlight !== request) return;
+        preloadInFlight = null;
         const cur = useEngineStore.getState();
         if (cur.track?.id !== track.id) {
           if (info) engine.clearQueued?.();
@@ -896,12 +896,14 @@ function startTransitionWatcher(): void {
         if (info) noteLoadTime(Date.now() - startedAt);
         preloadedNext = { fromTrackId: track.id, itemId: next.id, info };
         if (info) {
-          const qr = computeTrackStaging(cur, info.scan?.integratedLufs ?? null, info.scan?.truePeakDbtp ?? null);
+          queuedLibraryIds.set(info, next.id);
+          const qr = computeTrackStaging(cur, info.scan?.integratedLufs ?? null, info.playbackPeakDbtp ?? info.scan?.truePeakDbtp ?? null);
           engine.setQueuedNormalizeGains?.(qr.gainDb, qr.rawGainDb);
         }
       })
       .catch(() => {
-        if (preloadInFlightKey === key) preloadInFlightKey = null;
+        if (preloadInFlight !== request) return;
+        preloadInFlight = null;
         if (useEngineStore.getState().track?.id === track.id) {
           preloadedNext = { fromTrackId: track.id, itemId: next.id, info: null };
         }
@@ -931,9 +933,9 @@ export function wireEngineEvents(): void {
     if (info?.deviceName) deviceSwitch(info.deviceName);
     const st = useEngineStore.getState();
     if (prev?.deviceName !== info?.deviceName || prev?.streamRate !== info?.streamRate || prev?.upsampleFactor !== info?.upsampleFactor) {
-      if (preloadedNext || preloadInFlightKey) {
+      if (preloadedNext || preloadInFlight) {
         preloadedNext = null;
-        preloadInFlightKey = null;
+        preloadInFlight = null;
       }
     }
     if (st.track && st.status !== 'loading' && (prev?.streamRate !== info?.streamRate || prev?.playbackPeakDbtp !== info?.playbackPeakDbtp)) {
@@ -967,10 +969,7 @@ export function wireEngineEvents(): void {
       const st = useEngineStore.getState();
       if (st.status === 'loading') return;
       const lib = useLibraryStore.getState();
-      const prevId = st.track?.id;
-      const targetItemId =
-        (preloadedNext && (!prevId || preloadedNext.fromTrackId === prevId) ? preloadedNext.itemId : null) ??
-        (plannedNext && (!prevId || plannedNext.fromTrackId === prevId) ? plannedNext.itemId : null);
+      const targetItemId = queuedLibraryIds.get(track);
       clearTransitionPlan(false);
       crossfadedFrom = null;
       if (targetItemId) {

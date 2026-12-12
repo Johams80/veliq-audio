@@ -8,6 +8,7 @@
 //! - The callback runs on the OS's real-time audio thread, which the system
 //!   does not throttle when VELIQ is in the background.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
@@ -36,8 +37,9 @@ use crate::telemetry::{CallbackSink, SharedTelemetry};
 pub enum EngineCmd {
     Play,
     Pause,
-    ClearNext,
+    ClearNext { generation: u64, through_track_id: u64 },
     QueuedGain {
+        track_id: u64,
         gain_db: f64,
         raw_gain_db: f64,
     },
@@ -51,9 +53,6 @@ pub enum EngineCmd {
     },
     Ab {
         mode: String,
-    },
-    Volume {
-        db: f64,
     },
     Tone {
         bass_db: f64,
@@ -135,11 +134,12 @@ fn eq_settings(bands: &[EqBandDto], preamp_db: f64) -> EqSettings {
 enum Cmd {
     Load(Arc<Track>),
     /// Pre-queue the next track for sample-exact gapless transition at track end.
-    QueueNext(Arc<Track>, (f64, f64)),
+    QueueNext(u64, Arc<Track>, (f64, f64)),
     ClearNext,
     /// Start a track now, crossfading out of the playing one over this many samples.
     Crossfade(Arc<Track>, usize),
     Engine(EngineCmd),
+    Volume(f64),
     Analyzer(Option<veliq_core::spectrum::SpectrumAnalyzer>),
     /// Parametric EQ, converted on the control thread (plain data: no allocation on the audio thread).
     Eq(EqSettings),
@@ -153,6 +153,7 @@ enum Garbage {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputInfo {
+    pub track_id: u64,
     pub platform: &'static str,
     pub device_name: String,
     pub follow_default: bool,
@@ -197,16 +198,21 @@ pub struct LoadInfo {
 
 pub enum Ctl {
     Load {
+        generation: u64,
+        track_id: u64,
         track: Arc<Track>,
         /// > 0: overlap with the playing track for this long (only without a stream rebuild).
         crossfade_ms: u32,
         reply: Sender<Result<LoadInfo, String>>,
     },
-    QueueNext {
+    PrepareNext {
+        generation: u64,
+        track_id: u64,
+        from_track_id: u64,
         track: Arc<Track>,
         reply: Sender<Result<Option<OutputInfo>, String>>,
     },
-    GaplessAdvanced,
+    GaplessAdvanced(u64),
     Engine(EngineCmd),
     SetOutput {
         device: Option<String>,
@@ -241,7 +247,20 @@ struct Mirror {
     crossfeed: u8,
 }
 
+struct PreparedTrack {
+    id: u64,
+    generation: u64,
+    source: Arc<Track>,
+    playing: Arc<Track>,
+    peak_dbtp: Option<f64>,
+    gains: Option<(f64, f64)>,
+}
+
 struct Control {
+    latest_load: Arc<AtomicU64>,
+    current_track_id: u64,
+    cleared_through: (u64, u64),
+    requested_volume: Option<Option<f64>>,
     ctl_tx: Sender<Ctl>,
     telemetry: SharedTelemetry,
     on_route: Box<dyn Fn(OutputInfo) + Send>,
@@ -301,15 +320,13 @@ struct Control {
     source: Option<Arc<Track>>,
     playing: Option<Arc<Track>>,
     playback_peak_dbtp: Option<f64>,
-    queued_source: Option<Arc<Track>>,
-    queued_playing: Option<Arc<Track>>,
-    queued_peak_dbtp: Option<f64>,
-    queued_gains: Option<(f64, f64)>,
+    queued: Option<PreparedTrack>,
+    canceled: Option<PreparedTrack>,
     error: Option<String>,
     garbage_tx: Sender<Garbage>,
 }
 
-pub fn spawn(telemetry: SharedTelemetry, on_route: Box<dyn Fn(OutputInfo) + Send>) -> Sender<Ctl> {
+pub fn spawn(telemetry: SharedTelemetry, latest_load: Arc<AtomicU64>, on_route: Box<dyn Fn(OutputInfo) + Send>) -> Sender<Ctl> {
     let (ctl_tx, ctl_rx) = mpsc::channel::<Ctl>();
     // Tracks and analyzers the engine let go of are freed here, never on the audio thread.
     let (garbage_tx, garbage_rx) = mpsc::channel::<Garbage>();
@@ -326,6 +343,10 @@ pub fn spawn(telemetry: SharedTelemetry, on_route: Box<dyn Fn(OutputInfo) + Send
         .name("veliq-output".into())
         .spawn(move || {
             let mut c = Control {
+                latest_load,
+                current_track_id: 0,
+                cleared_through: (0, 0),
+                requested_volume: None,
                 ctl_tx: tx,
                 telemetry,
                 on_route,
@@ -376,10 +397,8 @@ pub fn spawn(telemetry: SharedTelemetry, on_route: Box<dyn Fn(OutputInfo) + Send
                 source: None,
                 playing: None,
                 playback_peak_dbtp: None,
-                queued_source: None,
-                queued_playing: None,
-                queued_peak_dbtp: None,
-                queued_gains: None,
+                queued: None,
+                canceled: None,
                 error: None,
                 garbage_tx,
             };
@@ -391,10 +410,7 @@ pub fn spawn(telemetry: SharedTelemetry, on_route: Box<dyn Fn(OutputInfo) + Send
 
 impl Control {
     fn clear_queued_state(&mut self) {
-        self.queued_source = None;
-        self.queued_playing = None;
-        self.queued_peak_dbtp = None;
-        self.queued_gains = None;
+        self.queued = None;
     }
 
     fn run(&mut self, rx: Receiver<Ctl>) {
@@ -427,30 +443,27 @@ impl Control {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             match msg {
-                Ctl::Load {
-                    track,
-                    crossfade_ms,
-                    reply,
-                } => {
-                    let r = self.load(track, crossfade_ms);
-                    let _ = reply.send(r);
+                Ctl::Load { generation, track_id, track, crossfade_ms, reply } => {
+                    let result = if generation == self.latest_load.load(Ordering::Acquire) {
+                        self.load(track, crossfade_ms, generation, track_id)
+                    } else {
+                        Err("load superseded".into())
+                    };
+                    let _ = reply.send(result);
                 }
-                Ctl::QueueNext { track, reply } => {
-                    let queued = self.queue_next(track);
-                    let _ = reply.send(Ok(queued.then(|| self.info())));
+                Ctl::PrepareNext { generation, track_id, from_track_id, track, reply } => {
+                    let current = generation == self.latest_load.load(Ordering::Acquire)
+                        && from_track_id == self.current_track_id
+                        && (generation != self.cleared_through.0 || track_id > self.cleared_through.1)
+                        && self.queued.as_ref().is_none_or(|queued| queued.id < track_id && queued.gains.is_none());
+                    let prepared = current && self.prepare_next(track_id, generation, track);
+                    let _ = reply.send(Ok(prepared.then(|| {
+                        let mut info = self.info();
+                        info.playback_peak_dbtp = self.queued.as_ref().and_then(|queued| queued.peak_dbtp);
+                        info
+                    })));
                 }
-                Ctl::GaplessAdvanced => {
-                    if self.queued_playing.is_some() {
-                        self.source = self.queued_source.take();
-                        self.playing = self.queued_playing.take();
-                        self.playback_peak_dbtp = self.queued_peak_dbtp.take();
-                        if let Some((g, rg)) = self.queued_gains.take() {
-                            self.mirror.gain_db = g;
-                            self.mirror.raw_gain_db = rg;
-                        }
-                        self.emit_route(false);
-                    }
-                }
+                Ctl::GaplessAdvanced(track_id) => self.promote_queued(track_id),
                 Ctl::Engine(cmd) => self.engine(cmd),
                 Ctl::SetOutput {
                     device,
@@ -497,16 +510,8 @@ impl Control {
                     }
                 }
                 Ctl::HwVolume(db) => {
-                    let ok = platform::set_hw_volume(&self.device_name, db);
-                    let now = platform::hw_volume(&self.device_name);
-                    platform::trace(format!(
-                        "device volume → {db:?} dB on “{}”: set {ok}, reads back {:?}",
-                        self.device_name,
-                        now.map(|v| (v.db * 10.0).round() / 10.0)
-                    ));
-                    if !ok {
-                        platform::trace(platform::probe(&self.device_name));
-                    }
+                    self.requested_volume = Some(db);
+                    self.apply_volume(db);
                 }
                 Ctl::Shutdown(done) => {
                     self.release();
@@ -520,6 +525,48 @@ impl Control {
 
     /// Is the output callback running, and is it writing sound? (Traced after each start, and
     /// whenever the callback stops.)
+    fn promote_queued(&mut self, track_id: u64) {
+        let next = self.queued.take_if(|queued| queued.id == track_id)
+            .or_else(|| self.canceled.take_if(|queued| queued.id == track_id));
+        if let Some(queued) = next {
+            self.current_track_id = track_id;
+            self.source = Some(queued.source);
+            self.playing = Some(queued.playing);
+            self.playback_peak_dbtp = queued.peak_dbtp;
+            if let Some((gain, raw_gain)) = queued.gains {
+                self.mirror.gain_db = gain;
+                self.mirror.raw_gain_db = raw_gain;
+            }
+            self.emit_route(false);
+        }
+    }
+
+    fn apply_volume(&mut self, requested: Option<f64>) {
+        let hardware = platform::hw_volume(&self.device_name);
+        let digital_db = if let Some(db) = requested {
+            if let Some(hardware) = hardware {
+                if platform::set_hw_volume(&self.device_name, Some(db)) {
+                    // A device can have a finite minimum and leave some attenuation to the engine.
+                    (db - hardware.min_db).min(0.0)
+                } else {
+                    platform::trace(format!("could not set volume on “{}”; applying digital attenuation", self.device_name));
+                    let current = platform::hw_volume(&self.device_name).unwrap_or(hardware);
+                    (db - current.db).min(0.0)
+                }
+            } else {
+                db
+            }
+        } else {
+            // Software mute guarantees silence with or without a writable CoreAudio mute.
+            if hardware.is_some() {
+                let _ = platform::set_hw_volume(&self.device_name, None);
+            }
+            -1000.0
+        };
+        self.mirror.volume_db = digital_db;
+        self.send(Cmd::Volume(digital_db));
+    }
+
     fn trace_io(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(st) = &self.io_stats else { return };
@@ -677,7 +724,6 @@ impl Control {
     fn engine(&mut self, cmd: EngineCmd) {
         let m = &mut self.mirror;
         match &cmd {
-            EngineCmd::Volume { db } => m.volume_db = *db,
             EngineCmd::Tone {
                 bass_db,
                 treble_db,
@@ -691,17 +737,31 @@ impl Control {
             }
             EngineCmd::Gain { db } => m.gain_db = *db,
             EngineCmd::RawGain { db } => m.raw_gain_db = *db,
-            EngineCmd::QueuedGain {
-                gain_db,
-                raw_gain_db,
-            } => {
-                if self.queued_playing.is_some() {
-                    self.queued_gains = Some((*gain_db, *raw_gain_db));
+            EngineCmd::QueuedGain { track_id, gain_db, raw_gain_db } => {
+                let gains = (*gain_db, *raw_gain_db);
+                let Some(queued) = self.queued.as_mut().filter(|queued| {
+                    queued.id == *track_id && queued.generation == self.latest_load.load(Ordering::Acquire)
+                }) else {
+                    return;
+                };
+                if queued.gains.replace(gains).is_none() {
+                    let track = queued.playing.clone();
+                    self.send(Cmd::QueueNext(*track_id, track, gains));
+                    return;
                 }
             }
-            EngineCmd::ClearNext => {
-                self.clear_queued_state();
-                self.send(Cmd::ClearNext);
+            EngineCmd::ClearNext { generation, through_track_id } => {
+                if *generation == self.latest_load.load(Ordering::Acquire) {
+                    self.cleared_through = self.cleared_through.max((*generation, *through_track_id));
+                }
+                if self.queued.as_ref().is_some_and(|queued| {
+                    queued.generation == *generation && queued.id <= *through_track_id
+                }) {
+                    if let Some(queued) = self.queued.take().filter(|queued| queued.gains.is_some()) {
+                        self.canceled = Some(queued);
+                    }
+                    self.send(Cmd::ClearNext);
+                }
                 return;
             }
             EngineCmd::Limiter {
@@ -924,7 +984,7 @@ impl Control {
         (engine, factor)
     }
 
-    fn load(&mut self, track: Arc<Track>, crossfade_ms: u32) -> Result<LoadInfo, String> {
+    fn load(&mut self, track: Arc<Track>, crossfade_ms: u32, generation: u64, track_id: u64) -> Result<LoadInfo, String> {
         self.clear_queued_state();
         let target = self.resolve().ok_or("no audio output device")?;
         let (rate, factor) = self.plan(&target, track.sample_rate);
@@ -936,14 +996,16 @@ impl Control {
             self.build_with_fallback(rate, factor)?;
         }
         let crossfade_ms = if rebuild { 0 } else { crossfade_ms };
-        self.set_playing_track(track, crossfade_ms);
+        self.set_playing_track(track, crossfade_ms, Some(generation))?;
+        self.current_track_id = track_id;
+        self.canceled = None;
         Ok(LoadInfo {
             output: self.info(),
         })
     }
 
-    /// Pre-queue `source` for sample-exact gapless playback when it matches the running stream.
-    fn queue_next(&mut self, source: Arc<Track>) -> bool {
+    /// Prepare PCM at the running stream rate. Arming waits for the UI's track-specific gain.
+    fn prepare_next(&mut self, id: u64, generation: u64, source: Arc<Track>) -> bool {
         if self.stream.is_none() || self.audio_tx.is_none() || self.stream_rate == 0 {
             return false;
         }
@@ -954,24 +1016,11 @@ impl Control {
         if rate != self.engine_rate || factor != self.factor {
             return false;
         }
-        let playing = if source.sample_rate == self.stream_rate {
-            self.queued_peak_dbtp = None;
-            source.clone()
-        } else {
-            let track = convert(&source, self.stream_rate);
-            let peak = track
-                .channels
-                .iter()
-                .map(|ch| measure_true_peak_f64(ch, 4))
-                .fold(0.0, f64::max);
-            self.queued_peak_dbtp = Some(gain_to_db(peak)).filter(|db| db.is_finite());
-            Arc::new(track)
-        };
-        let gains = (self.mirror.gain_db, self.mirror.raw_gain_db);
-        self.queued_source = Some(source);
-        self.queued_playing = Some(playing.clone());
-        self.queued_gains = Some(gains);
-        self.send(Cmd::QueueNext(playing, gains));
+        let (playing, peak_dbtp) = prepare_track(&source, self.stream_rate);
+        if generation != self.latest_load.load(Ordering::Acquire) {
+            return false;
+        }
+        self.queued = Some(PreparedTrack { id, generation, source, playing, peak_dbtp, gains: None });
         true
     }
 
@@ -1002,7 +1051,7 @@ impl Control {
         self.engine_rate = rate;
         self.factor = factor;
         self.build_with_fallback(rate, factor)?;
-        self.set_playing_track(src, 0);
+        self.set_playing_track(src, 0, None)?;
         let pos = (pos as f64 * self.stream_rate as f64 / old_rate as f64).round() as usize;
         self.send(Cmd::Engine(EngineCmd::Seek { sample: pos }));
         if was_playing {
@@ -1012,25 +1061,19 @@ impl Control {
     }
 
     /// Convert before DSP so the limiter and meters see the same samples sent to the OS.
-    fn set_playing_track(&mut self, source: Arc<Track>, crossfade_ms: u32) {
-        let playing = if source.sample_rate == self.stream_rate {
-            self.playback_peak_dbtp = None;
-            source.clone()
-        } else if let Some(prepared) = self.playing.as_ref().filter(|track| {
+    fn set_playing_track(&mut self, source: Arc<Track>, crossfade_ms: u32, generation: Option<u64>) -> Result<(), String> {
+        let (playing, peak) = if let Some(prepared) = self.playing.as_ref().filter(|track| {
             track.sample_rate == self.stream_rate
                 && self.source.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, &source))
         }) {
-            prepared.clone()
+            (prepared.clone(), self.playback_peak_dbtp)
         } else {
-            let track = convert(&source, self.stream_rate);
-            let peak = track
-                .channels
-                .iter()
-                .map(|ch| measure_true_peak_f64(ch, 4))
-                .fold(0.0, f64::max);
-            self.playback_peak_dbtp = Some(gain_to_db(peak)).filter(|db| db.is_finite());
-            Arc::new(track)
+            prepare_track(&source, self.stream_rate)
         };
+        if generation.is_some_and(|generation| generation != self.latest_load.load(Ordering::Acquire)) {
+            return Err("load superseded".into());
+        }
+        self.playback_peak_dbtp = peak;
         self.source = Some(source);
         self.playing = Some(playing.clone());
         if crossfade_ms > 0 && self.stream_rate > 0 {
@@ -1039,6 +1082,7 @@ impl Control {
         } else {
             self.send(Cmd::Load(playing));
         }
+        Ok(())
     }
 
     fn release(&mut self) {
@@ -1321,6 +1365,9 @@ impl Control {
         };
         self.audio_tx = Some(audio_tx);
         self.stream_rate = rate;
+        if let Some(db) = self.requested_volume {
+            self.apply_volume(db);
+        }
         if let Ok(mut t) = self.telemetry.lock() {
             t.latency = None;
         }
@@ -1362,10 +1409,27 @@ impl Control {
             let t0 = Instant::now();
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
-                    Cmd::Load(t) => engine.load(t),
-                    Cmd::QueueNext(t, gains) => engine.queue_next(t, Some(gains)),
-                    Cmd::ClearNext => engine.clear_queued(),
-                    Cmd::Crossfade(t, n) => engine.crossfade_to(t, n),
+                    Cmd::Load(t) => {
+                        sink.queued_track_id = None;
+                        engine.load(t);
+                    }
+                    Cmd::QueueNext(id, t, gains) => {
+                        engine.queue_next(t, Some(gains));
+                        sink.queued_track_id = Some(id);
+                    }
+                    Cmd::ClearNext => {
+                        sink.queued_track_id = None;
+                        engine.clear_queued();
+                    }
+                    Cmd::Crossfade(t, n) => {
+                        sink.queued_track_id = None;
+                        engine.crossfade_to(t, n);
+                    }
+                    Cmd::Engine(EngineCmd::QueuedGain { track_id, gain_db, raw_gain_db }) => {
+                        if sink.queued_track_id == Some(track_id) {
+                            engine.set_queued_gains(gain_db, raw_gain_db);
+                        }
+                    }
                     Cmd::Analyzer(a) => {
                         if let Some(old) = engine.set_analyzer(a) {
                             let _ = garbage.send(Garbage::Analyzer(old));
@@ -1379,6 +1443,7 @@ impl Control {
                         engine.set_visuals_active(visible);
                     }
                     Cmd::Engine(c) => apply(&mut engine, c),
+                    Cmd::Volume(db) => engine.set_volume_db(db),
                     Cmd::Eq(s) => engine.set_eq(&s),
                 }
             }
@@ -1461,6 +1526,7 @@ impl Control {
                 .unwrap_or_default()
         };
         OutputInfo {
+            track_id: self.current_track_id,
             platform: std::env::consts::OS,
             device_name: self.device_name.clone(),
             follow_default: self.follow_default,
@@ -1497,11 +1563,7 @@ fn apply(engine: &mut Engine, c: EngineCmd) {
     match c {
         EngineCmd::Play => engine.play(),
         EngineCmd::Pause => engine.pause(),
-        EngineCmd::ClearNext => engine.clear_queued(),
-        EngineCmd::QueuedGain {
-            gain_db,
-            raw_gain_db,
-        } => engine.set_queued_gains(gain_db, raw_gain_db),
+        EngineCmd::ClearNext { .. } | EngineCmd::QueuedGain { .. } => {},
         EngineCmd::Seek { sample } => engine.seek(sample),
         EngineCmd::Loop { a, b, enabled } => engine.set_loop(a, b, enabled),
         EngineCmd::Ab { mode } => engine.set_ab(if mode == "raw" {
@@ -1509,7 +1571,6 @@ fn apply(engine: &mut Engine, c: EngineCmd) {
         } else {
             AbMode::Processed
         }),
-        EngineCmd::Volume { db } => engine.set_volume_db(db),
         EngineCmd::Tone {
             bass_db,
             treble_db,
@@ -1529,6 +1590,15 @@ fn apply(engine: &mut Engine, c: EngineCmd) {
         EngineCmd::Crossfeed { level } => engine.set_crossfeed(CrossfeedLevel::from_index(level)),
         EngineCmd::FftSize { .. } | EngineCmd::Eq { .. } | EngineCmd::OutputAnalysis { .. } => {}
     }
+}
+
+fn prepare_track(source: &Arc<Track>, rate: u32) -> (Arc<Track>, Option<f64>) {
+    if source.sample_rate == rate {
+        return (source.clone(), None);
+    }
+    let track = convert(source, rate);
+    let peak = track.channels.iter().map(|ch| measure_true_peak_f64(ch, 4)).fold(0.0, f64::max);
+    (Arc::new(track), Some(gain_to_db(peak)).filter(|db| db.is_finite()))
 }
 
 /// Offline conversion to the device rate (channels in parallel).

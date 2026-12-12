@@ -130,6 +130,7 @@ pub struct Engine {
     fade_length: usize,
     fade_pos: usize,
     fade_gain: f64,
+    fade_raw_gain: f64,
     fade_index: usize,
     fade_samples: usize,
     length: usize,
@@ -200,6 +201,7 @@ impl Engine {
             fade_length: 0,
             fade_pos: 0,
             fade_gain: 1.0,
+            fade_raw_gain: 1.0,
             fade_index: 0,
             fade_samples: 0,
             length: 0,
@@ -342,6 +344,7 @@ impl Engine {
         self.fade_length = self.length;
         self.fade_pos = self.pos;
         self.fade_gain = self.gain;
+        self.fade_raw_gain = self.raw_gain;
         self.fade_index = 0;
         self.fade_samples = n;
         self.length = self.source.as_ref().map_or(0, |t| t.len());
@@ -578,6 +581,7 @@ impl Engine {
         for i in 0..frames {
             // --- source with declick ramp
             let (mut l, mut r) = (0.0f64, 0.0f64);
+            let (mut outgoing_l, mut outgoing_r) = (0.0, 0.0);
             let mut pending_swap_gains: Option<(f64, f64)> = None;
             if self.playing {
                 if self.declick < self.declick_target {
@@ -605,11 +609,9 @@ impl Engine {
                         if let Some(o) = self.fade_source.as_deref() {
                             let o0 = &o.channels[0];
                             let o1 = o.channels.get(1).unwrap_or(o0);
-                            let g_out = (t * std::f64::consts::FRAC_PI_2).cos()
-                                * g
-                                * (self.fade_gain / self.gain.max(1e-6));
-                            l += o0[self.fade_pos] * g_out;
-                            r += o1[self.fade_pos] * g_out;
+                            let g_out = (t * std::f64::consts::FRAC_PI_2).cos() * g;
+                            outgoing_l = o0[self.fade_pos] * g_out;
+                            outgoing_r = o1[self.fade_pos] * g_out;
                         }
                         self.fade_pos += 1;
                     }
@@ -658,6 +660,9 @@ impl Engine {
 
             // --- master volume (one-pole smoothing)
             self.volume += (self.volume_target - self.volume) * self.volume_coef;
+            if self.volume_target == 0.0 && self.volume < 1e-9 {
+                self.volume = 0.0;
+            }
             l *= self.volume;
             r *= self.volume;
 
@@ -666,30 +671,35 @@ impl Engine {
             if (self.raw_gain_target - self.raw_gain).abs() < 1e-9 {
                 self.raw_gain = self.raw_gain_target;
             }
-            let raw_l = self.raw_delay[0].tick(if self.raw_gain == 1.0 {
-                l
-            } else {
-                l * self.raw_gain
-            });
-            let raw_r = self.raw_delay[1].tick(if self.raw_gain == 1.0 {
-                r
-            } else {
-                r * self.raw_gain
-            });
+            let mut raw_l = l * self.raw_gain;
+            let mut raw_r = r * self.raw_gain;
+            let overlap = outgoing_l != 0.0 || outgoing_r != 0.0;
+            if overlap {
+                let scale = self.volume * self.fade_raw_gain;
+                raw_l += outgoing_l * scale;
+                raw_r += outgoing_r * scale;
+            }
+            let raw_l = self.raw_delay[0].tick(raw_l);
+            let raw_r = self.raw_delay[1].tick(raw_r);
 
             // --- processed path: tone -> EQ -> normalize gain -> true-peak limiter
+            self.gain += (self.gain_target - self.gain) * self.volume_coef;
+            if (self.gain_target - self.gain).abs() < 1e-9 {
+                self.gain = self.gain_target;
+            }
             frame[0] = l;
             frame[1] = r;
+            if overlap {
+                let scale = self.volume * self.fade_gain / self.gain.max(1e-6);
+                frame[0] += outgoing_l * scale;
+                frame[1] += outgoing_r * scale;
+            }
             self.tone.process_frame(&mut frame);
             if !self.eq.is_bypassed() {
                 self.eq.process_frame(&mut frame);
             }
             if !self.crossfeed.is_bypassed() {
                 self.crossfeed.process_frame(&mut frame);
-            }
-            self.gain += (self.gain_target - self.gain) * self.volume_coef;
-            if (self.gain_target - self.gain).abs() < 1e-9 {
-                self.gain = self.gain_target;
             }
             if self.gain != 1.0 {
                 frame[0] *= self.gain;
@@ -701,6 +711,8 @@ impl Engine {
             if let Some((gain_db, raw_gain_db)) = pending_swap_gains {
                 self.set_gain_db(gain_db);
                 self.set_raw_gain_db(raw_gain_db);
+                self.gain = self.gain_target;
+                self.raw_gain = self.raw_gain_target;
             }
 
             // --- A/B crossfade (settled: pass that path through exactly)

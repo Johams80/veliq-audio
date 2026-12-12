@@ -401,7 +401,7 @@ async function restoreAndSaveLibrary(): Promise<void> {
   try {
     database = await openLibraryStorage();
     let saved = await readLibrary(database);
-    const hasLegacyCache = Object.keys(persisted.loudness).length > 0 || Object.keys(persisted.truePeaks).length > 0;
+    let hasLegacyCache = Object.keys(persisted.loudness).length > 0 || Object.keys(persisted.truePeaks).length > 0;
     const mergedLoudness = { ...persisted.loudness, ...saved.loudness };
     const mergedPeaks = { ...persisted.truePeaks, ...saved.truePeaks };
     useLibraryStore.setState({
@@ -421,12 +421,49 @@ async function restoreAndSaveLibrary(): Promise<void> {
         loudness: mergedLoudness,
         truePeaks: mergedPeaks,
       };
-      const { favorites, playlists, shuffle, repeat, autoAdvance, crossfadeSec } = useLibraryStore.getState();
-      savePersisted('library', { favorites, playlists, shuffle, repeat, autoAdvance, crossfadeSec });
     }
     let saving = false;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     const db = database;
+    const channel = typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined'
+      ? new BroadcastChannel('veliq-library')
+      : null;
+    let refreshRequested = false;
+    let refreshing = false;
+    let applyingArchive = false;
+
+    const refresh = async () => {
+      if (!refreshRequested || refreshing || saving || pending) return;
+      refreshing = true;
+      refreshRequested = false;
+      try {
+        const archive = await readLibrary(db);
+        // Keep local edits made during the read, and leave the playing track alone.
+        if (saving || pending || refreshRequested) {
+          refreshRequested = true;
+          return;
+        }
+        const currentId = useLibraryStore.getState().currentId;
+        saved = {
+          ...archive,
+          currentId: currentId && archive.items.some((item) => item.id === currentId) ? currentId : null,
+        };
+        applyingArchive = true;
+        useLibraryStore.setState(saved);
+      } catch (error) {
+        reportError(error);
+      } finally {
+        applyingArchive = false;
+        refreshing = false;
+        if (refreshRequested && !saving && !pending) void refresh();
+      }
+    };
+    if (channel) {
+      channel.onmessage = () => {
+        refreshRequested = true;
+        void refresh();
+      };
+    }
 
     const flush = async () => {
       if (debounceTimer !== null) {
@@ -442,12 +479,21 @@ async function restoreAndSaveLibrary(): Promise<void> {
         try {
           await writeLibrary(db, saved, snapshot);
           saved = snapshot;
+          if (hasLegacyCache) {
+            hasLegacyCache = false;
+            const { favorites, playlists, shuffle, repeat, autoAdvance, crossfadeSec } = useLibraryStore.getState();
+            savePersisted('library', { favorites, playlists, shuffle, repeat, autoAdvance, crossfadeSec });
+          }
+          channel?.postMessage('saved');
           useLibraryStore.setState({ storageStatus: pending ? 'saving' : 'saved', storageError: null });
         } catch (error) {
+          pending ??= snapshot;
           reportError(error);
+          break;
         }
       }
       saving = false;
+      void refresh();
     };
 
     const scheduleFlush = () => {
@@ -456,6 +502,7 @@ async function restoreAndSaveLibrary(): Promise<void> {
     };
 
     useLibraryStore.subscribe((state, previous) => {
+      if (applyingArchive) return;
       if (
         state.items === previous.items &&
         state.queue === previous.queue &&
@@ -478,6 +525,10 @@ async function restoreAndSaveLibrary(): Promise<void> {
 
     if (typeof window !== 'undefined') {
       window.addEventListener('pagehide', () => void flush());
+      window.addEventListener('focus', () => {
+        refreshRequested = true;
+        void refresh();
+      });
     }
   } catch (error) {
     database?.close();

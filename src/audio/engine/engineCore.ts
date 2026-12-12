@@ -110,6 +110,7 @@ export class EngineCore {
   private fadeLength = 0;
   private fadePos = 0;
   private fadeGain = 1;
+  private fadeRawGain = 1;
   private fadeIndex = 0;
   private fadeSamples = 0;
   /** Pre-queued next track for sample-exact gapless transition at the active track's end. */
@@ -175,6 +176,7 @@ export class EngineCore {
     this.fadeLength = this.length;
     this.fadePos = this.pos;
     this.fadeGain = this.gain;
+    this.fadeRawGain = this.rawGain;
     this.fadeIndex = 0;
     this.fadeSamples = n;
     this.source = channels;
@@ -402,6 +404,10 @@ export class EngineCore {
       // --- source with declick ramp
       let l = 0;
       let r = 0;
+      let outgoingL = 0;
+      let outgoingR = 0;
+      let outgoingGain = 1;
+      let outgoingRawGain = 1;
       let pendingSwapGains: { gainDb: number; rawGainDb: number } | null = null;
       if (this.playing) {
         if (this.declick < this.declickTarget) this.declick++;
@@ -422,9 +428,11 @@ export class EngineCore {
           if (this.fadePos < this.fadeLength) {
             const o0 = this.fadeSource[0];
             const o1 = this.fadeSource[1] ?? o0;
-            const gOut = Math.cos(t * Math.PI * 0.5) * g * (this.fadeGain / Math.max(1e-6, this.gain));
-            l += o0[this.fadePos] * gOut;
-            r += o1[this.fadePos] * gOut;
+            const gOut = Math.cos(t * Math.PI * 0.5) * g;
+            outgoingL = o0[this.fadePos] * gOut;
+            outgoingR = o1[this.fadePos] * gOut;
+            outgoingGain = this.fadeGain;
+            outgoingRawGain = this.fadeRawGain;
             this.fadePos++;
           }
           if (++this.fadeIndex >= this.fadeSamples) this.endCrossfade();
@@ -473,17 +481,29 @@ export class EngineCore {
       // --- raw path (latency-compensated; optional level-match gain)
       this.rawGain += (this.rawGainTarget - this.rawGain) * this.volumeCoef;
       if (Math.abs(this.rawGainTarget - this.rawGain) < 1e-9) this.rawGain = this.rawGainTarget;
-      const rawL = this.rawDelay[0].tick(this.rawGain === 1 ? l : l * this.rawGain);
-      const rawR = this.rawDelay[1].tick(this.rawGain === 1 ? r : r * this.rawGain);
+      let rawL = l * this.rawGain;
+      let rawR = r * this.rawGain;
+      if (outgoingL !== 0 || outgoingR !== 0) {
+        const scale = this.volume * outgoingRawGain;
+        rawL += outgoingL * scale;
+        rawR += outgoingR * scale;
+      }
+      rawL = this.rawDelay[0].tick(rawL);
+      rawR = this.rawDelay[1].tick(rawR);
 
       // --- processed path: (volume, applied above) → tone/balance → normalize gain → True-Peak Limiter (last)
+      this.gain += (this.gainTarget - this.gain) * this.volumeCoef;
+      if (Math.abs(this.gainTarget - this.gain) < 1e-9) this.gain = this.gainTarget;
       frame[0] = l;
       frame[1] = r;
+      if (outgoingL !== 0 || outgoingR !== 0) {
+        const scale = this.volume * outgoingGain / Math.max(1e-6, this.gain);
+        frame[0] += outgoingL * scale;
+        frame[1] += outgoingR * scale;
+      }
       this.tone.processFrame(frame);
       if (!this.eq.isBypassed) this.eq.processFrame(frame);
       if (!this.crossfeed.isBypassed) this.crossfeed.processFrame(frame);
-      this.gain += (this.gainTarget - this.gain) * this.volumeCoef;
-      if (Math.abs(this.gainTarget - this.gain) < 1e-9) this.gain = this.gainTarget;
       if (this.gain !== 1) {
         frame[0] *= this.gain;
         frame[1] *= this.gain;
@@ -492,6 +512,8 @@ export class EngineCore {
       if (pendingSwapGains) {
         this.setGainDb(pendingSwapGains.gainDb);
         this.setRawGainDb(pendingSwapGains.rawGainDb);
+        this.gain = this.gainTarget;
+        this.rawGain = this.rawGainTarget;
       }
 
       // --- A/B crossfade

@@ -386,3 +386,42 @@ fn crossfade_when_paused_is_a_plain_start() {
     let (l, _) = render(&mut e, &mut rec, 20, |_, _| {});
     assert!((l[20 * B - 1] - 0.25).abs() < 1e-6);
 }
+
+#[test]
+fn source_direct_crossfade_keeps_unity_gain() {
+    let n = SR as usize;
+    let fade = 4410;
+    let mut c = cfg();
+    c.limiter_enabled = false;
+    let mut e = Engine::new(c);
+    e.load(track(vec![0.5; n], vec![0.5; n]));
+    e.set_ab(AbMode::Raw);
+    e.set_raw_gain_db(0.0);
+    e.set_gain_db(-6.0);
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    render_f64(&mut e, &mut rec, 20);
+    e.crossfade_to(track(vec![0.0; n], vec![0.0; n]), fade);
+    e.set_gain_db(0.0);
+    e.snap();
+    let (out, _) = render_f64(&mut e, &mut rec, 8);
+    let expected = 0.5 * (500.5 * std::f64::consts::FRAC_PI_2 / fade as f64).cos();
+    assert!((out[500] - expected).abs() < 1e-5, "{} vs {expected}", out[500]);
+}
+
+#[test]
+fn digital_mute_reaches_exact_silence_without_a_hardware_control() {
+    let n = SR as usize;
+    let mut c = cfg();
+    c.limiter_enabled = false;
+    let mut e = Engine::new(c);
+    e.load(track_f64(vec![0.5; n], vec![-0.5; n]));
+    e.play();
+    let mut rec = Rec::default();
+    render_f64(&mut e, &mut rec, 20);
+    e.set_volume_db(-1000.0);
+    let (left, right) = render_f64(&mut e, &mut rec, 150);
+    assert_eq!(left[left.len() - 1], 0.0);
+    assert_eq!(right[right.len() - 1], 0.0);
+}

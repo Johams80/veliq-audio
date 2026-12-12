@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { APP_CONFIG, type KnobFinish, type ScreenMode, type TabId } from '../config/app.config';
-import { THEME_DEFAULTS, ensureContrast, type ThemeTokens } from '../config/theme';
+import { THEMES, ensureContrast, type ThemeId, type ThemeTokens } from '../config/theme';
 import type { VuReferenceSetting } from '../audio/telemetry/vuReference';
 import { loadPersisted, savePersisted } from './persist';
 
@@ -13,6 +13,7 @@ export interface UiState {
   subTab: SubTabState;
   screenMode: ScreenMode;
   theme: ThemeTokens;
+  themeId: ThemeId | 'custom';
   /** Set when the contrast guard had to adjust a picked accent. */
   themeNotice: string | null;
   meterMode: MeterMode;
@@ -22,6 +23,7 @@ export interface UiState {
   setSubTab(tab: TabId, sub: string): void;
   setScreenMode(mode: ScreenMode): void;
   setAccent(which: 'accentPrimary' | 'accentSecondary', hex: string): void;
+  setTheme(id: ThemeId): void;
   resetTheme(): void;
   setMeterMode(mode: MeterMode): void;
   setKnobFinish(finish: KnobFinish): void;
@@ -42,14 +44,15 @@ const isVuReference = (v: unknown): v is VuReferenceSetting =>
   v === 'auto' || (typeof v === 'number' && (APP_CONFIG.meter.vuReferenceOptions as readonly number[]).includes(v));
 
 const persisted = loadPersisted('ui', {
-  theme: { ...THEME_DEFAULTS } as ThemeTokens,
+  themeId: 'obsidian' as ThemeId | 'custom',
+  theme: { ...THEMES.obsidian.tokens } as ThemeTokens,
   meterMode: 'bar' as MeterMode,
   knobFinish: APP_CONFIG.defaultKnobFinish as KnobFinish,
   vuReference: APP_CONFIG.meter.defaultVuReference as VuReferenceSetting,
 });
 
-const save = (s: Pick<UiState, 'theme' | 'meterMode' | 'knobFinish' | 'vuReference'>) =>
-  savePersisted('ui', { theme: s.theme, meterMode: s.meterMode, knobFinish: s.knobFinish, vuReference: s.vuReference });
+const save = (s: Pick<UiState, 'theme' | 'themeId' | 'meterMode' | 'knobFinish' | 'vuReference'>) =>
+  savePersisted('ui', { theme: s.theme, themeId: s.themeId, meterMode: s.meterMode, knobFinish: s.knobFinish, vuReference: s.vuReference });
 
 export const useUiStore = create<UiState>()((set, get) => ({
   activeTab: 'listen',
@@ -57,6 +60,7 @@ export const useUiStore = create<UiState>()((set, get) => ({
   // Screen mode always starts in `default`; fullscreen requires a user gesture.
   screenMode: 'default',
   theme: persisted.theme,
+  themeId: persisted.themeId in THEMES ? persisted.themeId : 'custom',
   themeNotice: null,
   meterMode: persisted.meterMode === 'vu' ? 'vu' : 'bar',
   knobFinish: isKnobFinish(persisted.knobFinish) ? persisted.knobFinish : (APP_CONFIG.defaultKnobFinish as KnobFinish),
@@ -80,14 +84,22 @@ export const useUiStore = create<UiState>()((set, get) => ({
     const theme = { ...get().theme, [which]: res.color };
     set({
       theme,
+      themeId: 'custom',
       themeNotice: res.adjusted ? `Adjusted to ${res.color} to keep ${res.ratio.toFixed(1)}:1 contrast on the base surface.` : null,
     });
-    save({ ...get(), theme });
+    save({ ...get(), theme, themeId: 'custom' });
+  },
+  setTheme: (themeId) => {
+    const preset = THEMES[themeId];
+    if (!preset) return;
+    const theme = { ...preset.tokens };
+    set({ theme, themeId, themeNotice: null });
+    save({ ...get(), theme, themeId });
   },
   resetTheme: () => {
-    const theme = { ...THEME_DEFAULTS } as ThemeTokens;
-    set({ theme, themeNotice: null });
-    save({ ...get(), theme });
+    const theme = { ...THEMES.obsidian.tokens };
+    set({ theme, themeId: 'obsidian', themeNotice: null });
+    save({ ...get(), theme, themeId: 'obsidian' });
   },
   setMeterMode: (meterMode) => {
     set({ meterMode });

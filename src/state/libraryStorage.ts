@@ -71,30 +71,76 @@ export async function readLibrary(database: IDBDatabase): Promise<LibraryArchive
   };
 }
 
-/** Write changed records and their order atomically. Unchanged audio is kept in place. */
+/** Apply local edits while keeping entries added by another window. */
+function mergeOrder(current: string[], previous: string[], next: string[], allowed: Set<string>): string[] {
+  const before = new Set(previous);
+  const local = new Set(next);
+  const unaffected = current.filter((id) => allowed.has(id) && (!before.has(id) || local.has(id)));
+  const present = new Set(unaffected);
+  const desired = next.filter((id) => allowed.has(id) && (present.has(id) || !before.has(id)));
+  if (previous.length === next.length && previous.every((id, index) => id === next[index])) return unaffected;
+
+  // Keep the positions of remote-only entries as the locally visible entries are reordered.
+  let index = 0;
+  const merged = unaffected.map((id) => local.has(id) ? desired[index++] : id);
+  return merged.concat(desired.slice(index));
+}
+
+function mergeMeasurements(
+  current: Record<string, number>, previous: Record<string, number>, next: Record<string, number>,
+): Record<string, number> {
+  const merged = { ...current };
+  for (const key of Object.keys(previous)) {
+    if (!Object.hasOwn(next, key)) delete merged[key];
+  }
+  for (const [key, value] of Object.entries(next)) {
+    if (previous[key] !== value) merged[key] = value;
+  }
+  return merged;
+}
+
+/** Rebase local edits on the latest catalog inside the same read/write transaction. */
 export async function writeLibrary(database: IDBDatabase, previous: LibraryArchive, snapshot: LibraryArchive): Promise<void> {
   const before = new Map(previous.items.map((item) => [item.id, item]));
+  const nextOrder = snapshot.items.map((item) => item.id);
   const transaction = database.transaction([TRACKS, CATALOG], 'readwrite');
   const done = transactionDone(transaction);
-  try {
-    const tracks = transaction.objectStore(TRACKS);
-    for (const item of snapshot.items) {
-      if (before.get(item.id) !== item) tracks.put(item);
-      before.delete(item.id);
+  const catalog = transaction.objectStore(CATALOG);
+  const request = catalog.get(STATE_KEY);
+  let writeError: unknown;
+  request.onsuccess = () => {
+    try {
+      const current = request.result as CatalogState | undefined;
+      const order = current?.order ?? [];
+      const allowed = new Set(order);
+      const tracks = transaction.objectStore(TRACKS);
+      for (const item of snapshot.items) {
+        const previousItem = before.get(item.id);
+        if (!previousItem && !allowed.has(item.id)) {
+          tracks.put(item);
+          allowed.add(item.id);
+        } else if (previousItem && previousItem !== item && allowed.has(item.id)) {
+          tracks.put(item);
+        }
+        before.delete(item.id);
+      }
+      for (const id of before.keys()) {
+        tracks.delete(id);
+        allowed.delete(id);
+      }
+
+      const selected = snapshot.currentId === previous.currentId ? current?.current : snapshot.currentId;
+      catalog.put({
+        order: mergeOrder(order, previous.items.map((item) => item.id), nextOrder, allowed),
+        queue: mergeOrder(current?.queue ?? [], previous.queue, snapshot.queue, allowed),
+        current: selected && allowed.has(selected) ? selected : null,
+        loudness: mergeMeasurements(current?.loudness ?? {}, previous.loudness, snapshot.loudness),
+        truePeaks: mergeMeasurements(current?.truePeaks ?? {}, previous.truePeaks, snapshot.truePeaks),
+      } satisfies CatalogState, STATE_KEY);
+    } catch (error) {
+      writeError = error;
+      transaction.abort();
     }
-    for (const id of before.keys()) tracks.delete(id);
-    const catalog: CatalogState = {
-      order: snapshot.items.map((item) => item.id),
-      queue: snapshot.queue,
-      current: snapshot.currentId,
-      loudness: snapshot.loudness,
-      truePeaks: snapshot.truePeaks,
-    };
-    transaction.objectStore(CATALOG).put(catalog, STATE_KEY);
-  } catch (error) {
-    transaction.abort();
-    await done.catch(() => undefined);
-    throw error;
-  }
-  await done;
+  };
+  await done.catch((error: unknown) => { throw writeError ?? error; });
 }

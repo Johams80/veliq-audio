@@ -65,6 +65,8 @@ impl AnalysisQueue {
 struct AppState {
     ctl: Mutex<Sender<Ctl>>,
     analysis: Arc<AnalysisQueue>,
+    latest_load: Arc<AtomicU64>,
+    decode_slot: Arc<tauri::async_runtime::Mutex<()>>,
 }
 
 impl AppState {
@@ -149,7 +151,7 @@ struct TelemetryEvent {
     position: usize,
     playing: bool,
     ended: u32,
-    gapless_advanced: u32,
+    gapless_track_id: Option<u64>,
     latency_samples: Option<usize>,
     overruns: u32,
     worst_callback_ratio: f32,
@@ -207,6 +209,12 @@ async fn set_output(
         .map_err(|_| "output did not answer".to_string())?
 }
 
+/// Invalidate previous loads before reading the new file in the webview.
+#[tauri::command]
+fn begin_load(state: State<'_, AppState>) -> u64 {
+    state.latest_load.fetch_add(1, Ordering::AcqRel) + 1
+}
+
 /// Body: the raw file bytes. Headers: x-track-id, x-ext (file extension hint), x-buckets, x-crossfade-ms.
 #[tauri::command]
 async fn load_track(
@@ -225,6 +233,13 @@ async fn load_track(
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000)
         .clamp(100, 10_000);
+    let generation: u64 = header(&request, "x-load-generation")
+        .and_then(|s| s.parse().ok())
+        .ok_or("missing load generation")?;
+    let latest_load = state.latest_load.clone();
+    if generation != latest_load.load(Ordering::Acquire) {
+        return Err("load superseded".into());
+    }
     let crossfade_ms: u32 = header(&request, "x-crossfade-ms")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
@@ -232,7 +247,12 @@ async fn load_track(
     let ctl = state.ctl.lock().map_err(|_| "engine unavailable")?.clone();
     let analysis = state.analysis.clone();
     let gen = analysis.next_gen();
+    let decode_slot = state.decode_slot.clone().lock_owned().await;
     tauri::async_runtime::spawn_blocking(move || -> Result<LoadReply, String> {
+        let _decode_slot = decode_slot;
+        if generation != latest_load.load(Ordering::Acquire) {
+            return Err("load superseded".into());
+        }
         let d = decode::decode(bytes, ext.as_deref())?;
         let fs = d.sample_rate as f64;
         let frames = d.channels[0].len();
@@ -246,6 +266,8 @@ async fn load_track(
         });
         let (tx, rx) = mpsc::channel();
         ctl.send(Ctl::Load {
+            generation,
+            track_id,
             track: track.clone(),
             crossfade_ms,
             reply: tx,
@@ -288,7 +310,7 @@ async fn load_track(
     .map_err(|e| e.to_string())?
 }
 
-/// Pre-decode and queue the next track when it can play on the running stream (sample-exact gapless).
+/// Prepare the next track. The webview arms it with its normalization gains after receiving metadata.
 #[tauri::command]
 async fn preload_track(
     state: State<'_, AppState>,
@@ -306,18 +328,38 @@ async fn preload_track(
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000)
         .clamp(100, 10_000);
+    let from_track_id = header(&request, "x-from-track-id")
+        .and_then(|s| s.parse().ok())
+        .ok_or("missing current track ID")?;
     let ctl = state.ctl.lock().map_err(|_| "engine unavailable")?.clone();
     let analysis = state.analysis.clone();
+    let latest_load = state.latest_load.clone();
+    let generation = latest_load.load(Ordering::Acquire);
+    // Preloading is opportunistic. Give a foreground load the decode slot if it is already busy.
+    let Ok(decode_slot) = state.decode_slot.clone().try_lock_owned() else {
+        return Ok(PreloadReply { queued: false, track: None });
+    };
     tauri::async_runtime::spawn_blocking(move || -> Result<PreloadReply, String> {
+        let _decode_slot = decode_slot;
+        if generation != latest_load.load(Ordering::Acquire) {
+            return Ok(PreloadReply { queued: false, track: None });
+        }
         let d = decode::decode(bytes, ext.as_deref())?;
         let fs = d.sample_rate as f64;
         let frames = d.channels[0].len();
+        let (scan, waveform) = {
+            let views: Vec<&[f64]> = d.channels.iter().map(|c| c.as_slice()).collect();
+            (quick_scan_f64(&views, fs), waveform_peaks_f64(&views, buckets))
+        };
         let track = Arc::new(Track {
             channels: d.channels,
             sample_rate: d.sample_rate,
         });
         let (tx, rx) = mpsc::channel();
-        ctl.send(Ctl::QueueNext {
+        ctl.send(Ctl::PrepareNext {
+            generation,
+            track_id,
+            from_track_id,
             track: track.clone(),
             reply: tx,
         })
@@ -326,19 +368,11 @@ async fn preload_track(
             .recv_timeout(Duration::from_secs(60))
             .map_err(|_| "output did not answer")??
         else {
-            return Ok(PreloadReply {
-                queued: false,
-                track: None,
-            });
+            return Ok(PreloadReply { queued: false, track: None });
         };
 
-        let (scan, waveform) = {
-            let views: Vec<&[f64]> = track.channels.iter().map(|c| c.as_slice()).collect();
-            (quick_scan_f64(&views, fs), waveform_peaks_f64(&views, buckets))
-        };
-        let gen = analysis.next_gen();
         analysis.submit(AnalysisJob {
-            gen,
+            gen: analysis.latest_gen.load(Ordering::Acquire),
             track_id,
             track,
             true_peak_dbtp: scan.true_peak_dbtp,
@@ -426,8 +460,8 @@ fn start_telemetry(app: AppHandle, shared: SharedTelemetry, ctl: Sender<Ctl>) {
                     Ok(mut s) => s.drain_into(&mut t),
                     Err(_) => continue,
                 }
-                if t.gapless_advanced > 0 {
-                    let _ = ctl.send(Ctl::GaplessAdvanced);
+                if let Some(track_id) = t.gapless_track_id {
+                    let _ = ctl.send(Ctl::GaplessAdvanced(track_id));
                 }
                 let n = t.frames.max(1) as f64;
                 let ev = TelemetryEvent {
@@ -463,7 +497,7 @@ fn start_telemetry(app: AppHandle, shared: SharedTelemetry, ctl: Sender<Ctl>) {
                     position: t.position,
                     playing: t.playing,
                     ended: t.ended,
-                    gapless_advanced: t.gapless_advanced,
+                    gapless_track_id: t.gapless_track_id,
                     latency_samples: t.latency,
                     overruns: t.overruns,
                     worst_callback_ratio: t.worst_callback_ratio,
@@ -483,8 +517,10 @@ pub fn run() {
             let shared: SharedTelemetry = Arc::new(Mutex::new(Shared::default()));
             let handle = app.handle().clone();
             let route_handle = handle.clone();
+            let latest_load = Arc::new(AtomicU64::new(0));
             let ctl = output::spawn(
                 shared.clone(),
+                latest_load.clone(),
                 Box::new(move |info: OutputInfo| {
                     let _ = route_handle.emit("veliq://route", info);
                 }),
@@ -501,6 +537,8 @@ pub fn run() {
             app.manage(AppState {
                 ctl: Mutex::new(ctl),
                 analysis,
+                latest_load,
+                decode_slot: Arc::new(tauri::async_runtime::Mutex::new(())),
             });
             Ok(())
         })
@@ -509,6 +547,7 @@ pub fn run() {
             engine_cmd,
             set_output,
             set_hw_volume,
+            begin_load,
             load_track,
             preload_track
         ])

@@ -53,7 +53,7 @@ interface TelemetryEvent {
   position: number;
   playing: boolean;
   ended: number;
-  gaplessAdvanced: number;
+  gaplessTrackId: number | null;
   latencySamples: number | null;
   overruns: number;
   worstCallbackRatio: number;
@@ -73,12 +73,11 @@ interface AnalysisEvent {
 type EngineCmd =
   | { type: 'play' }
   | { type: 'pause' }
-  | { type: 'clearNext' }
-  | { type: 'queuedGain'; gainDb: number; rawGainDb: number }
+  | { type: 'clearNext'; generation: number; throughTrackId: number }
+  | { type: 'queuedGain'; trackId: number; gainDb: number; rawGainDb: number }
   | { type: 'seek'; sample: number }
   | { type: 'loop'; a: number; b: number; enabled: boolean }
   | { type: 'ab'; mode: AbMode }
-  | { type: 'volume'; db: number }
   | { type: 'outputAnalysis'; enabled: boolean }
   | { type: 'tone'; bassDb: number; trebleDb: number; balance: number }
   | { type: 'eq'; bands: EqBand[]; preampDb: number }
@@ -114,6 +113,13 @@ function loadPrefs(): NativePrefs {
   return { ...v1, device: null };
 }
 
+interface PreparedTrack {
+  info: LoadedTrackInfo;
+  peaks: WaveformPeaks;
+  analysis: AnalysisResult | null;
+  armed: boolean;
+}
+
 export class TauriNativeAdapter implements AudioEngineAdapter {
   readonly kind = 'tauri-native' as const;
 
@@ -129,6 +135,7 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
   private outputAnalysis = false;
   private spectrumActive = false;
   private loadSeq = 0;
+  private generation = 0;
   private analysisFrames: OutputAnalysisFrame[] = [];
   private meters: Float32Array[] = [];
   private columns: Float32Array[] = [];
@@ -137,11 +144,12 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
   private seq = 0;
   private current: { id: number; peaks: WaveformPeaks; sourceRate: number } | null = null;
   private preloadSeq = 0;
-  private queued: { info: LoadedTrackInfo; peaks: WaveformPeaks; analysis: AnalysisResult | null } | null = null;
+  private queued: PreparedTrack | null = null;
+  private canceled: PreparedTrack | null = null;
+  private preparing: { id: number; analysis: AnalysisEvent | null } | null = null;
   private artworkUrl: string | null = null;
   private limiterOn: boolean = APP_CONFIG.audio.limiter.defaultEnabled;
   private latencySamples: number | null = null;
-  private volumeDb = 0;
   private ready: Promise<void>;
 
   constructor() {
@@ -180,11 +188,7 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
       this.prefs = { ...this.prefs, device: null };
       savePersisted(PREFS_KEY, this.prefs);
     }
-    const wasHw = !!this.info?.hwVolume;
     this.info = info;
-    // With a hardware volume control the knob drives the device, and the digital path stays at
-    // unity (bit-exact). Without one (HDMI, many DACs) the knob is a digital gain in the engine.
-    if (!!info.hwVolume !== wasHw) void this.cmd({ type: 'volume', db: info.hwVolume ? 0 : this.volumeDb });
     setNativeOutput(info);
     diagnostics.attachNative(info);
   }
@@ -240,16 +244,19 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
       this.emit('latency');
     }
     if (t.overruns > 0 || t.worstCallbackRatio > 0) diagnostics.onNative(t.overruns, t.worstCallbackRatio);
-    for (let i = 0; i < (t.gaplessAdvanced ?? 0); i++) {
-      const q = this.queued;
-      this.queued = null;
-      if (q) {
+    if (t.gaplessTrackId != null) {
+      const queued = this.queued?.info.id === t.gaplessTrackId ? this.queued : null;
+      const canceled = this.canceled?.info.id === t.gaplessTrackId ? this.canceled : null;
+      const prepared = queued ?? canceled;
+      if (prepared?.armed) {
+        if (queued) this.queued = null;
+        if (canceled) this.canceled = null;
         if (this.artworkUrl) URL.revokeObjectURL(this.artworkUrl);
-        this.artworkUrl = q.info.artworkUrl;
-        this.current = { id: q.info.id, sourceRate: q.info.decodedRate, peaks: q.peaks };
-        diagnostics.log('track', `gapless → #${q.info.id} (${q.info.fileName})`);
-        this.emit('gaplessAdvanced', { track: q.info });
-        if (q.analysis) this.emit('analysis', q.analysis);
+        this.artworkUrl = prepared.info.artworkUrl;
+        this.current = { id: prepared.info.id, sourceRate: prepared.info.decodedRate, peaks: prepared.peaks };
+        diagnostics.log('track', `gapless → #${prepared.info.id} (${prepared.info.fileName})`);
+        this.emit('gaplessAdvanced', { track: prepared.info });
+        if (prepared.analysis) this.emit('analysis', prepared.analysis);
       }
     }
     for (let i = 0; i < t.ended; i++) {
@@ -272,6 +279,8 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
       this.emit('analysis', { trackId: a.trackId, loudness, peaks: this.current.peaks });
     } else if (this.queued && a.trackId === this.queued.info.id) {
       this.queued.analysis = { trackId: a.trackId, loudness, peaks: this.queued.peaks };
+    } else if (this.preparing?.id === a.trackId) {
+      this.preparing.analysis = a;
     }
   }
 
@@ -284,11 +293,14 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
 
   async load(file: File, opts: LoadOptions = {}): Promise<LoadedTrackInfo> {
     const seq = ++this.loadSeq;
-    this.preloadSeq++;
-    if (this.queued?.info.artworkUrl) URL.revokeObjectURL(this.queued.info.artworkUrl);
-    this.queued = null;
+    this.clearQueued();
+    if (this.canceled?.info.artworkUrl) URL.revokeObjectURL(this.canceled.info.artworkUrl);
+    this.canceled = null;
     await this.ready;
     if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
+    const generation = await invoke<number>('begin_load');
+    if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
+    this.generation = generation;
     const meta = await sniffMetadata(file);
     if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     if (/opus/i.test(meta.codec)) throw new Error('The native decoder cannot play Opus. Use the web player in a browser with Opus support.');
@@ -300,6 +312,7 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     const r = await invoke<LoadReply>('load_track', bytes, {
       headers: {
         'x-track-id': String(id),
+        'x-load-generation': String(generation),
         'x-ext': ext,
         'x-buckets': String(WAVEFORM_BUCKETS),
         // The output overlaps the tracks only when it can stay at the same stream rate.
@@ -339,6 +352,9 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
   }
 
   async preloadNext(file: File): Promise<LoadedTrackInfo | null> {
+    const fromTrackId = this.current?.id;
+    const generation = this.generation;
+    if (!fromTrackId) return null;
     const pSeq = ++this.preloadSeq;
     const lSeq = this.loadSeq;
     await this.ready;
@@ -351,20 +367,27 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     const id = ++this.seq;
     const ext = file.name.includes('.') ? (file.name.split('.').pop() ?? '') : '';
     diagnostics.log('track', `preload #${id} (native decode)`);
-    const reply = await invoke<PreloadReply>('preload_track', bytes, {
-      headers: {
-        'x-track-id': String(id),
-        'x-ext': ext,
-        'x-buckets': String(WAVEFORM_BUCKETS),
-      },
-    });
-    if (pSeq !== this.preloadSeq || lSeq !== this.loadSeq) {
-      if (reply.queued) void this.cmd({ type: 'clearNext' });
+    const preparing: { id: number; analysis: AnalysisEvent | null } = { id, analysis: null };
+    this.preparing = preparing;
+    let reply: PreloadReply;
+    try {
+      reply = await invoke<PreloadReply>('preload_track', bytes, {
+        headers: {
+          'x-track-id': String(id),
+          'x-from-track-id': String(fromTrackId),
+          'x-ext': ext,
+          'x-buckets': String(WAVEFORM_BUCKETS),
+        },
+      });
+    } finally {
+      if (this.preparing === preparing) this.preparing = null;
+    }
+    if (pSeq !== this.preloadSeq || lSeq !== this.loadSeq || this.current?.id !== fromTrackId) {
+      if (reply.queued) void this.cmd({ type: 'clearNext', generation, throughTrackId: id });
       return null;
     }
     if (!reply.queued || !reply.track) return null;
     const r = reply.track;
-    this.setInfo(r.output);
     if (this.queued?.info.artworkUrl) URL.revokeObjectURL(this.queued.info.artworkUrl);
     const { picture, ...metadata } = meta;
     const artworkUrl = picture ? URL.createObjectURL(new Blob([picture.data as BlobPart], { type: picture.mime })) : null;
@@ -391,20 +414,29 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
       sourceChannels: r.channels,
       scan,
     };
-    this.queued = { info, peaks, analysis: null };
+    info.playbackPeakDbtp = r.output.playbackPeakDbtp;
+    this.queued = { info, peaks, analysis: null, armed: false };
+    if (preparing.analysis) this.onAnalysis(preparing.analysis);
     return info;
   }
 
   setQueuedNormalizeGains(gainDb: number, rawGainDb: number): void {
     if (!this.queued) return;
-    void this.cmd({ type: 'queuedGain', gainDb, rawGainDb });
+    this.queued.armed = true;
+    void this.cmd({ type: 'queuedGain', trackId: this.queued.info.id, gainDb, rawGainDb });
   }
 
   clearQueued(): void {
     this.preloadSeq++;
-    if (this.queued?.info.artworkUrl) URL.revokeObjectURL(this.queued.info.artworkUrl);
+    const queued = this.queued;
+    if (queued?.armed) {
+      if (this.canceled?.info.artworkUrl) URL.revokeObjectURL(this.canceled.info.artworkUrl);
+      this.canceled = queued;
+    } else if (queued?.info.artworkUrl) {
+      URL.revokeObjectURL(queued.info.artworkUrl);
+    }
     this.queued = null;
-    void this.cmd({ type: 'clearNext' });
+    void this.cmd({ type: 'clearNext', generation: this.generation, throughTrackId: this.seq });
   }
 
   async play(): Promise<void> {
@@ -432,13 +464,8 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
   }
 
   setVolumeDb(db: number): void {
-    // Muted is −∞ dB, which JSON cannot carry (it becomes null); −1000 dB is silence too.
-    this.volumeDb = Number.isFinite(db) ? db : -1000;
-    if (this.info?.hwVolume) {
-      void invoke<void>('set_hw_volume', { db: Number.isFinite(db) ? db : null }).catch((e: unknown) => this.emit('error', `Native volume: ${String(e)}`));
-      return;
-    }
-    void this.cmd({ type: 'volume', db: this.volumeDb });
+    // Native output owns the hardware write and the digital fallback on the same route.
+    void invoke<void>('set_hw_volume', { db: Number.isFinite(db) ? db : null }).catch((e: unknown) => this.emit('error', `Native volume: ${String(e)}`));
   }
 
   setLimiter(enabled: boolean, ceilingDbtp: number): void {
@@ -582,5 +609,6 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     this.unlisten = [];
     if (this.artworkUrl) URL.revokeObjectURL(this.artworkUrl);
     if (this.queued?.info.artworkUrl) URL.revokeObjectURL(this.queued.info.artworkUrl);
+    if (this.canceled?.info.artworkUrl) URL.revokeObjectURL(this.canceled.info.artworkUrl);
   }
 }

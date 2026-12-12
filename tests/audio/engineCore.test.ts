@@ -459,8 +459,8 @@ describe('gapless queue transitions', () => {
     const boundaryInL = lenA - 3 * BLOCK;
     // Last sample of A is untouched 0.25.
     expect(L[boundaryInL - 1]).toBeCloseTo(0.25, 6);
-    // Immediately the next sample belongs to B (no fade or zero gap), and settles to -6 dB gain.
-    expect(L[boundaryInL]).toBeLessThan(0);
+    // The first sample of B plays at its own gain, without a fade or zero gap.
+    expect(L[boundaryInL]).toBeCloseTo(-0.5 * 10 ** (-6 / 20), 6);
     expect(L[L.length - 1]).toBeCloseTo(-0.5 * 10 ** (-6 / 20), 4);
   });
 
@@ -492,4 +492,19 @@ describe('gapless queue transitions', () => {
     expect(core.isPlaying).toBe(true);
     expect(L[L.length - 1]).toBeCloseTo(0.4, 5);
   });
+});
+
+it('Source Direct crossfade keeps the outgoing track at unity', () => {
+  const dc = (value: number) => [new Float32Array(SR).fill(value), new Float32Array(SR).fill(value)];
+  const { core } = startedCore(dc(0.5), config({ enabled: false }));
+  core.setAb('raw');
+  core.setRawGainDb(0);
+  core.setGainDb(-6);
+  core.snapVolume();
+  render(core, 20);
+  core.crossfadeTo(dc(0), 4800);
+  core.setGainDb(0);
+  core.snapVolume();
+  const [out] = render(core, 8);
+  expect(out[500]).toBeCloseTo(0.5 * Math.cos((500.5 * Math.PI) / 9600), 5);
 });
