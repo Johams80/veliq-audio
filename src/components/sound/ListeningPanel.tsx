@@ -19,9 +19,17 @@ const WEEK = 7 * 24 * 3600 * 1000;
 export function ListeningPanel() {
   return (
     <div className="listening">
-      <HeadphoneCorrection />
+      <section className="card listening__intro">
+        <span className="eyebrow">Signal processing</span>
+        <p className="muted small">
+          Tailor playback to your headphones, speakers, room and listening level. Device correction and equalization shape frequency response; crossfeed changes headphone spatiality; tone, balance and loudness compensation adjust how the system sounds in your setup.
+        </p>
+      </section>
       <div className="listening__col">
+        <DeviceCorrection />
         <CrossfeedCard />
+      </div>
+      <div className="listening__col">
         <LoudnessCard />
         <ProfilesCard />
       </div>
@@ -29,7 +37,7 @@ export function ListeningPanel() {
   );
 }
 
-function HeadphoneCorrection() {
+function DeviceCorrection() {
   const applyCorrection = useEngineStore((s) => s.applyCorrection);
   const eq = useEngineStore((s) => s.eq);
   const [index, setIndex] = useState<AutoEqEntry[] | null>(() => {
@@ -53,7 +61,7 @@ function HeadphoneCorrection() {
       setIndex(entries);
       setStatus(`${entries.length.toLocaleString()} headphones available.`);
     } catch (e) {
-      setStatus(`Could not download the list (${e instanceof Error ? e.message : String(e)}). Check the internet connection, or import a ParametricEQ.txt from autoeq.app.`);
+      setStatus(`Could not download the list (${e instanceof Error ? e.message : String(e)}). Check the internet connection, or import a parametric EQ text file.`);
     } finally {
       setBusy(false);
     }
@@ -86,11 +94,15 @@ function HeadphoneCorrection() {
   };
 
   const importFile = async (f: File) => {
-    const { bands, preampDb } = parseParametricEq(await f.text());
-    if (!bands.length) return setStatus('That file has no parametric EQ filters (expected lines like “Filter 1: ON PK Fc 105 Hz Gain 6 dB Q 0.7”).');
-    const name = f.name.replace(/\s*ParametricEQ\.txt$/i, '').replace(/\.txt$/i, '');
-    applyCorrection(name, bands, preampDb);
-    setStatus(`${name} imported: ${bands.length} bands, pre-amp ${preampDb.toFixed(1)} dB.`);
+    try {
+      const { bands, preampDb } = parseParametricEq(await f.text());
+      if (!bands.length) return setStatus('No supported parametric filters found. Expected Equalizer APO style lines such as “Filter 1: ON PK Fc 105 Hz Gain 6 dB Q 0.7”.');
+      const name = f.name.replace(/\s*ParametricEQ\.(txt|eq|apo)$/i, '').replace(/\.(txt|eq|apo)$/i, '');
+      applyCorrection(name, bands, preampDb);
+      setStatus(`${name} imported: ${Math.min(bands.length, 10)} of ${bands.length} filters applied, pre-amp ${preampDb.toFixed(1)} dB.`);
+    } catch (e) {
+      setStatus(`Could not read that correction file (${e instanceof Error ? e.message : String(e)}).`);
+    }
   };
 
   const results = useMemo(() => {
@@ -103,21 +115,20 @@ function HeadphoneCorrection() {
   return (
     <section className="card listening__corr">
       <header className="card__head">
-        <span className="eyebrow">Headphone correction</span>
+        <span className="eyebrow">Headphone & speaker correction</span>
         <span className="spacer" />
         <button type="button" className="btn btn--small" onClick={() => fileRef.current?.click()}>
-          Import ParametricEQ.txt
+          Import measured EQ
         </button>
-        <input ref={fileRef} type="file" accept=".txt,text/plain" hidden onChange={(e) => e.target.files?.[0] && void importFile(e.target.files[0])} />
+        <input ref={fileRef} type="file" accept=".txt,.eq,.apo,text/plain" hidden onChange={(e) => e.target.files?.[0] && void importFile(e.target.files[0])} />
       </header>
       <p className="muted small">
-        Pick your headphones: VELIQ loads a parametric EQ, computed by AutoEq from published measurements, that brings them toward a neutral (Harman) target. It goes into the
-        Equalizer, where you can adjust it. Results depend on fit and on your unit; treat it as a starting point.
+        Search AutoEq’s measured headphone profiles, or import a parametric correction exported from a measurement tool such as Room EQ Wizard or Equalizer APO. VELIQ applies it in the Equalizer, where you can inspect and adjust each filter. Measurement position, fit and your individual device affect the result, so treat correction as a starting point.
       </p>
       {eq.preset?.startsWith('autoeq:') && <p className="small">Active: {eq.presetName}</p>}
       {index ? (
         <>
-          <input className="listening__search" placeholder="Search headphones, e.g. HD 650, Sony WH-1000XM4, AirPods Pro" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search headphones" />
+          <input className="listening__search" placeholder="Search measured headphones, e.g. HD 650 or AirPods Pro" value={query} onChange={(e) => setQuery(e.target.value)} aria-label="Search measured headphones" />
           <ul className="listening__results">
             {results.map((e) => (
               <li key={e.path}>
@@ -136,7 +147,7 @@ function HeadphoneCorrection() {
         </button>
       )}
       {status && <p className="small muted">{status}</p>}
-      <p className="small muted">Data: AutoEq by Jaakko Pasanen (MIT licence), downloaded from GitHub when you search; nothing is sent about you.</p>
+      <p className="small muted">AutoEq data by Jaakko Pasanen (MIT licence) is downloaded from GitHub when you search. Imported speaker/room files must contain Equalizer APO style parametric filters; FIR impulse responses are not supported here.</p>
     </section>
   );
 }
@@ -169,7 +180,7 @@ function LoudnessCard() {
         <span className="spacer" />
         <OnOff label="Loudness compensation" value={loudness.enabled} onChange={(v) => setLoudness({ enabled: v })} />
       </header>
-      <div className="listening__row">
+      <div className="listening__ref">
         <span className="muted small">0 dB on the knob ≈</span>
         <PresetSelector label="Reference level" value={loudness.refPhon} options={REF_OPTIONS} onChange={(v) => setLoudness({ refPhon: v })} disabled={!loudness.enabled} />
       </div>

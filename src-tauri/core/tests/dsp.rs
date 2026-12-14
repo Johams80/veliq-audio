@@ -220,3 +220,22 @@ fn output_analysis_merges_rendered_audio_without_losing_channel_power() {
     assert!((captured.peak - 0.25).abs() < 0.0001);
     assert!((captured.cross / (captured.left * captured.right).sqrt() + 1.0).abs() < 1e-9);
 }
+
+#[test]
+fn parallel_true_peak_equals_the_serial_scan_exactly() {
+    use veliq_core::oversampler::{measure_true_peak_f64, measure_true_peak_f64_serial};
+    let mut s: u64 = 99;
+    // Long enough to split across cores; an inter-sample over sits right on a segment boundary region.
+    let n = (1usize << 22) + 12_345;
+    let x: Vec<f64> = (0..n)
+        .map(|i| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let noise = (s as f64 / u64::MAX as f64 - 0.5) * 0.4;
+            let tone = if (n / 2 - 64..n / 2 + 64).contains(&i) { (i as f64 * 1.9).sin() * 0.97 } else { 0.0 };
+            noise + tone
+        })
+        .collect();
+    assert_eq!(measure_true_peak_f64(&x, 4), measure_true_peak_f64_serial(&x, 4));
+}

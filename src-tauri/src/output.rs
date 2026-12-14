@@ -18,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use veliq_core::crossfeed::CrossfeedLevel;
 use veliq_core::eq::{BandKind, EqBand, EqSettings};
 use veliq_core::output_analysis::OutputAnalysisTap;
-use veliq_core::oversampler::measure_true_peak_f64;
 use veliq_core::resample::resample_f64;
 use veliq_core::tone::ToneSettings;
 use veliq_core::units::gain_to_db;
@@ -203,7 +202,15 @@ pub enum Ctl {
         track: Arc<Track>,
         /// > 0: overlap with the playing track for this long (only without a stream rebuild).
         crossfade_ms: u32,
+        /// Measure the playback peak before replying (normalize needs it before the first sample).
+        /// Otherwise it is measured in the background and reported with the next route event.
+        peak_now: bool,
         reply: Sender<Result<LoadInfo, String>>,
+    },
+    /// A background measurement of the playing (upsampled) track's true peak finished.
+    PlaybackPeak {
+        track: std::sync::Weak<Track>,
+        dbtp: Option<f64>,
     },
     PrepareNext {
         generation: u64,
@@ -443,9 +450,9 @@ impl Control {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             match msg {
-                Ctl::Load { generation, track_id, track, crossfade_ms, reply } => {
+                Ctl::Load { generation, track_id, track, crossfade_ms, peak_now, reply } => {
                     let result = if generation == self.latest_load.load(Ordering::Acquire) {
-                        self.load(track, crossfade_ms, generation, track_id)
+                        self.load(track, crossfade_ms, generation, track_id, peak_now)
                     } else {
                         Err("load superseded".into())
                     };
@@ -464,6 +471,15 @@ impl Control {
                     })));
                 }
                 Ctl::GaplessAdvanced(track_id) => self.promote_queued(track_id),
+                Ctl::PlaybackPeak { track, dbtp } => {
+                    let current = track
+                        .upgrade()
+                        .is_some_and(|t| self.playing.as_ref().is_some_and(|p| Arc::ptr_eq(p, &t)));
+                    if current {
+                        self.playback_peak_dbtp = dbtp;
+                        self.emit_route(false);
+                    }
+                }
                 Ctl::Engine(cmd) => self.engine(cmd),
                 Ctl::SetOutput {
                     device,
@@ -984,7 +1000,7 @@ impl Control {
         (engine, factor)
     }
 
-    fn load(&mut self, track: Arc<Track>, crossfade_ms: u32, generation: u64, track_id: u64) -> Result<LoadInfo, String> {
+    fn load(&mut self, track: Arc<Track>, crossfade_ms: u32, generation: u64, track_id: u64, peak_now: bool) -> Result<LoadInfo, String> {
         self.clear_queued_state();
         let target = self.resolve().ok_or("no audio output device")?;
         let (rate, factor) = self.plan(&target, track.sample_rate);
@@ -996,7 +1012,7 @@ impl Control {
             self.build_with_fallback(rate, factor)?;
         }
         let crossfade_ms = if rebuild { 0 } else { crossfade_ms };
-        self.set_playing_track(track, crossfade_ms, Some(generation))?;
+        self.set_playing_track(track, crossfade_ms, Some(generation), peak_now)?;
         self.current_track_id = track_id;
         self.canceled = None;
         Ok(LoadInfo {
@@ -1016,7 +1032,8 @@ impl Control {
         if rate != self.engine_rate || factor != self.factor {
             return false;
         }
-        let (playing, peak_dbtp) = prepare_track(&source, self.stream_rate);
+        // Preloading runs ahead of time: measure its peak now so its normalize gain is ready.
+        let (playing, peak_dbtp) = prepare_track(&source, self.stream_rate, true);
         if generation != self.latest_load.load(Ordering::Acquire) {
             return false;
         }
@@ -1051,7 +1068,7 @@ impl Control {
         self.engine_rate = rate;
         self.factor = factor;
         self.build_with_fallback(rate, factor)?;
-        self.set_playing_track(src, 0, None)?;
+        self.set_playing_track(src, 0, None, false)?;
         let pos = (pos as f64 * self.stream_rate as f64 / old_rate as f64).round() as usize;
         self.send(Cmd::Engine(EngineCmd::Seek { sample: pos }));
         if was_playing {
@@ -1061,19 +1078,35 @@ impl Control {
     }
 
     /// Convert before DSP so the limiter and meters see the same samples sent to the OS.
-    fn set_playing_track(&mut self, source: Arc<Track>, crossfade_ms: u32, generation: Option<u64>) -> Result<(), String> {
+    fn set_playing_track(&mut self, source: Arc<Track>, crossfade_ms: u32, generation: Option<u64>, peak_now: bool) -> Result<(), String> {
         let (playing, peak) = if let Some(prepared) = self.playing.as_ref().filter(|track| {
             track.sample_rate == self.stream_rate
                 && self.source.as_ref().is_some_and(|previous| Arc::ptr_eq(previous, &source))
         }) {
             (prepared.clone(), self.playback_peak_dbtp)
         } else {
-            prepare_track(&source, self.stream_rate)
+            prepare_track(&source, self.stream_rate, peak_now)
         };
         if generation.is_some_and(|generation| generation != self.latest_load.load(Ordering::Acquire)) {
             return Err("load superseded".into());
         }
         self.playback_peak_dbtp = peak;
+        // An upsampled view whose peak was not measured up front: measure it in the background
+        // (after decoding finishes) and report it, without holding up playback.
+        if peak.is_none() && playing.upsample_source().is_some() {
+            let weak = Arc::downgrade(&playing);
+            let tx = self.ctl_tx.clone();
+            std::thread::Builder::new()
+                .name("veliq-peak".into())
+                .spawn(move || {
+                    let Some(t) = weak.upgrade() else { return };
+                    t.wait_complete(std::time::Duration::from_secs(600));
+                    let dbtp = Some(gain_to_db(t.true_peak())).filter(|db| db.is_finite());
+                    drop(t);
+                    let _ = tx.send(Ctl::PlaybackPeak { track: weak, dbtp });
+                })
+                .ok();
+        }
         self.source = Some(source);
         self.playing = Some(playing.clone());
         if crossfade_ms > 0 && self.stream_rate > 0 {
@@ -1592,21 +1625,41 @@ fn apply(engine: &mut Engine, c: EngineCmd) {
     }
 }
 
-fn prepare_track(source: &Arc<Track>, rate: u32) -> (Arc<Track>, Option<f64>) {
+/// The track as the engine will play it at `rate`, and its playback true peak when known.
+///
+/// - Same rate: the decoded track itself (bit-perfect path; no peak needed).
+/// - An integer multiple (optional upsampling, ×2…×8): an on-demand upsampled view, bit-identical
+///   to converting the whole track but available at once and without a second copy in memory.
+///   The DSP, limiter and meters run on exactly these samples. Its peak is measured now when
+///   `peak_now` (waiting for the decode to finish), otherwise in the background by the caller.
+/// - Any other ratio (the device cannot run the track's rate): converted offline, as before.
+fn prepare_track(source: &Arc<Track>, rate: u32, peak_now: bool) -> (Arc<Track>, Option<f64>) {
     if source.sample_rate == rate {
         return (source.clone(), None);
     }
+    let measure = |t: &Track| Some(gain_to_db(t.true_peak())).filter(|db| db.is_finite());
+    if rate > source.sample_rate && rate % source.sample_rate == 0 && rate / source.sample_rate <= 8 {
+        let view = Arc::new(Track::upsampled(source.clone(), (rate / source.sample_rate) as usize));
+        if !peak_now {
+            return (view, None);
+        }
+        view.wait_complete(std::time::Duration::from_secs(300));
+        let peak = measure(&view);
+        return (view, peak);
+    }
+    // Rate conversion to a non-multiple is offline and needs every sample: wait for the decoder.
+    source.wait_complete(std::time::Duration::from_secs(300));
     let track = convert(source, rate);
-    let peak = track.channels.iter().map(|ch| measure_true_peak_f64(ch, 4)).fold(0.0, f64::max);
-    (Arc::new(track), Some(gain_to_db(peak)).filter(|db| db.is_finite()))
+    let peak = measure(&track);
+    (Arc::new(track), peak)
 }
 
 /// Offline conversion to the device rate (channels in parallel).
 fn convert(t: &Track, rate: u32) -> Track {
     let channels = std::thread::scope(|s| {
         let handles: Vec<_> = t
-            .channels
-            .iter()
+            .channels()
+            .into_iter()
             .map(|ch| s.spawn(move || resample_f64(ch, t.sample_rate, rate)))
             .collect();
         handles
@@ -1614,10 +1667,7 @@ fn convert(t: &Track, rate: u32) -> Track {
             .map(|h| h.join().unwrap_or_default())
             .collect()
     });
-    Track {
-        channels,
-        sample_rate: rate,
-    }
+    Track::new(channels, rate)
 }
 
 /// An output device to open: its name, and the cpal handle where cpal is used (not macOS).

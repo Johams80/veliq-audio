@@ -1,6 +1,6 @@
 import { useCallback, useId, useRef, type CSSProperties, type KeyboardEvent, type PointerEvent, type WheelEvent } from 'react';
 import { APP_CONFIG, type KnobFinish } from '../../config/app.config';
-import { useUiStore } from '../../state/ui.store';
+import { effectiveKnobFinish, useUiStore } from '../../state/ui.store';
 import { arcPath, dragValue, normToAngle, stepValue, valueToNorm, type Taper } from './knobMath';
 
 export interface HardwareKnobProps {
@@ -34,7 +34,7 @@ const DOUBLE_TAP_MS = 300;
  */
 export function HardwareKnob(props: HardwareKnobProps) {
   const { label, value, min, max, defaultValue, onChange, step, taper = 'linear', unit = '', accent = 'primary', size = 72, disabled = false } = props;
-  const userFinish = useUiStore((s) => s.knobFinish);
+  const userFinish = useUiStore(effectiveKnobFinish);
   const metal = APP_CONFIG.knobFinishes[props.finish ?? userFinish] ?? APP_CONFIG.knobFinishes.silver;
   const range = { min, max, step, taper };
   // Default readout precision follows the step (0.5 → 1 decimal); without a step, small ranges get 1 decimal.

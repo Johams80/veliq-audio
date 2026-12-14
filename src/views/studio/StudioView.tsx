@@ -35,6 +35,24 @@ function isAnalyzeSection(section: string): section is AnalyzeSection {
   return Object.prototype.hasOwnProperty.call(APP_CONFIG.analyzeGraphs, section);
 }
 
+/** Analyze's A/B and alignment controls. They live at the right of the sub-tab bar, so every Analyze page keeps its full height. */
+export function StudioToolbar() {
+  const chain = useEngineStore((s) => s.signalPath?.chain);
+  const enableSourceDirect = useEngineStore((s) => s.enableSourceDirect);
+  const sr = useEngineStore((s) => s.native?.engineRate || s.signalPath?.contextRate || 48000);
+  return (
+    <div className="studio-toolbar">
+      <button type="button" className="btn btn--small" title="Preserves your volume. Bypasses listening DSP and disables optional upsampling." onClick={() => void enableSourceDirect()}>Source Direct</button>
+      <AbSwitch />
+      {chain && (
+        <span className="chip mono" title="The Original path is delayed by exactly this much so A/B never shifts in time">
+          aligned · {chain.totalSamples} smp ({samplesToMs(chain.totalSamples, sr).toFixed(2)} ms)
+        </span>
+      )}
+    </div>
+  );
+}
+
 export function StudioView() {
   const sub = useUiStore((s) => s.subTab.studio);
   const title = APP_CONFIG.subTabs.studio.find((tab) => tab.id === sub)?.label ?? 'Spectrogram';
@@ -44,9 +62,6 @@ export function StudioView() {
   const graph = graphSection && tabs ? selection[graphSection] ?? tabs[0].id : null;
   const graphPrefix = `analyze-${sub}`;
   const trackId = useEngineStore((s) => s.track?.id);
-  const chain = useEngineStore((s) => s.signalPath?.chain);
-  const enableSourceDirect = useEngineStore((s) => s.enableSourceDirect);
-  const sr = useEngineStore((s) => s.native?.engineRate || s.signalPath?.contextRate || 48000);
   return (
     <div className="view studio">
       {graphSection && tabs && graph && (
@@ -54,21 +69,6 @@ export function StudioView() {
           <Tabs tabs={tabs} active={graph} onSelect={(id) => setSelection((current) => ({ ...current, [graphSection]: id }))} ariaLabel={`${title} graphs`} level="graph" idPrefix={graphPrefix} />
         </nav>
       )}
-      <header className="section-head">
-        <div>
-          <div className="eyebrow eyebrow--accent">Analyze</div>
-          <h2>{title}</h2>
-        </div>
-        <span className="section-head__actions">
-          <button type="button" className="btn btn--small" title="Preserves your volume. Bypasses listening DSP and disables optional upsampling." onClick={() => void enableSourceDirect()}>Source Direct</button>
-          <AbSwitch />
-          {chain && (
-            <span className="chip mono" title="The Original path is delayed by exactly this much so A/B never shifts in time">
-              aligned · {chain.totalSamples} smp ({samplesToMs(chain.totalSamples, sr).toFixed(2)} ms)
-            </span>
-          )}
-        </span>
-      </header>
       {sub === 'spectrogram' && (
         <div className="studio__spectrogram" key={trackId}>
           <SpectrogramPanel />

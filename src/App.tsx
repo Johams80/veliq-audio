@@ -16,7 +16,7 @@ import { useUiStore } from './state/ui.store';
 import { ListenView } from './views/listen/ListenView';
 import { SettingsView } from './views/settings/SettingsView';
 import { SoundView } from './views/sound/SoundView';
-import { StudioView } from './views/studio/StudioView';
+import { StudioToolbar, StudioView } from './views/studio/StudioView';
 
 const VIEWS: Record<TabId, () => JSX.Element> = {
   listen: ListenView,
@@ -130,6 +130,7 @@ export function App() {
                 idPrefix={`sub-${ui.activeTab}`}
                 counts={ui.activeTab === 'listen' ? counts : undefined}
               />
+              {ui.activeTab === 'studio' && <StudioToolbar />}
             </div>
           )}
           <main className="app__main" role="tabpanel" id={`top-panel-${ui.activeTab}`} aria-labelledby={`top-tab-${ui.activeTab}`}>

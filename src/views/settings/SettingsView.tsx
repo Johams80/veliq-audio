@@ -1,13 +1,14 @@
-import { useEffect, type CSSProperties } from 'react';
+import { useEffect, useState, type CSSProperties } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { APP_CONFIG, type FftSize, type KnobFinish, type RouteProfileId } from '../../config/app.config';
-import { THEMES, type ThemeId } from '../../config/theme';
+import { THEMES, THEME_GROUPS, knobFinishForTheme, type ThemeId } from '../../config/theme';
 import { samplesToMs } from '../../audio/engine/latency';
 import type { CapabilityGroup } from '../../audio/capabilities';
 import { KnobSwatch } from '../../components/hardware/HardwareKnob';
 import { PresetSelector, type PresetOption } from '../../components/hardware/PresetSelector';
 import { CEILING_PRESETS, MODE_PRESETS, TARGET_PRESETS } from '../../components/hardware/presets';
 import { CapabilityBadge } from '../../components/shell/CapabilityBadge';
+import { Tabs } from '../../components/shell/Tabs';
 import { goToScreenMode } from '../../platform/screenMode.web';
 import { useEngineStore } from '../../state/engine.store';
 import { useLibraryStore } from '../../state/library.store';
@@ -20,24 +21,12 @@ export function SettingsView() {
   const sub = useUiStore((s) => s.subTab.settings);
   return (
     <div className="view settings">
-      <header className="section-head">
-        <div>
-          <div className="eyebrow eyebrow--accent">Preferences</div>
-          <h2>Settings</h2>
-        </div>
-      </header>
       {sub === 'playback' && <PlaybackPanel />}
       {sub === 'loudness' && <LoudnessPanel />}
       {sub === 'output' && <OutputPanel />}
       {sub === 'library' && <LibraryPanel />}
       {sub === 'appearance' && <AppearancePanel />}
-      {sub === 'system' && (
-        <>
-          <HealthPanel />
-          <DspPanel />
-          <DiagnosticsPanel />
-        </>
-      )}
+      {sub === 'system' && <SystemPanel />}
     </div>
   );
 }
@@ -139,12 +128,12 @@ function LoudnessPanel() {
     <div className="grid-2">
       <section className="panel">
         <h3>Normalization</h3>
-        <Toggle label="Normalize loudness" hint="Measures each track’s loudness and true peak to apply gain within the available headroom." checked={s.normalize.enabled} onChange={(v) => s.setNormalize({ enabled: v })} />
+        <Toggle label="Normalize loudness" hint="Measures each track’s loudness and true peak and sets one gain for the whole track." checked={s.normalize.enabled} onChange={(v) => s.setNormalize({ enabled: v })} />
         <div className="row">
           <PresetSelector label="Normalize mode (settings)" value={s.normalize.mode} options={MODE_PRESETS} onChange={(v) => s.setNormalize({ mode: v })} disabled={!s.normalize.enabled} />
         </div>
         <p className="small muted">
-          Max clean uses the available true-peak headroom. Target aims for the selected loudness while preserving the track’s dynamics.
+          Max clean never limits: each song as loud as its own true peak allows. Target brings every song to the selected loudness; the true-peak limiter holds any peaks that would pass the ceiling (with the limiter off, Target stops at the clean headroom).
         </p>
         {s.normalize.mode === 'target' && (
           <div className="row">
@@ -516,7 +505,7 @@ function VuReferencePanel() {
   const setVuReference = useUiStore((s) => s.setVuReference);
   const vu = useVuReference();
   return (
-    <section className="panel">
+    <section className="panel appearance__vu">
       <h3>VU meter reference</h3>
       <PresetSelector
         label="VU meter reference"
@@ -524,9 +513,8 @@ function VuReferencePanel() {
         value={String(setting)}
         onChange={(v) => setVuReference(v === 'auto' ? 'auto' : Number(v))}
       />
-      <p className="small muted">
-        Now 0 VU = {vu.dbfs} dBFS. Auto leaves {APP_CONFIG.meter.vuAutoHeadroomDb} dB above the estimated track loudness.
-        Higher references give loud tracks more room on the dial. Needle response is {APP_CONFIG.meter.vuIntegrationMs} ms.
+      <p className="small muted" title={`Auto leaves ${APP_CONFIG.meter.vuAutoHeadroomDb} dB above the estimated track loudness. Higher references give loud tracks more room on the dial. Needle response is ${APP_CONFIG.meter.vuIntegrationMs} ms.`}>
+        Now 0 VU = {vu.dbfs} dBFS.
       </p>
     </section>
   );
@@ -546,26 +534,58 @@ function AppearancePanel() {
       screenMode: st.screenMode,
     })),
   );
+  const themeFinish = knobFinishForTheme(ui.theme);
   return (
-    <div className="grid-2">
+    <div className="appearance-grid">
       <section className="panel appearance__themes">
         <div className="appearance__heading">
-          <div><h3>Color themes</h3><p className="small muted">Choose a palette, then fine-tune its accents below.</p></div>
+          <h3>Color themes</h3>
           <span className="appearance__count">{Object.keys(THEMES).length} palettes</span>
         </div>
-        <div className="theme-grid" role="radiogroup" aria-label="Color theme">
-          {(Object.entries(THEMES) as [ThemeId, typeof THEMES[ThemeId]][]).map(([id, preset]) => (
-            <button key={id} type="button" role="radio" aria-checked={ui.themeId === id} className={`theme-card${ui.themeId === id ? ' is-on' : ''}`} onClick={() => ui.setTheme(id)}>
-              <span className="theme-card__preview" style={{ '--swatch-bg': preset.tokens.bgBase, '--swatch-panel': preset.tokens.bgElevated, '--swatch-primary': preset.tokens.accentPrimary, '--swatch-secondary': preset.tokens.accentSecondary } as React.CSSProperties} aria-hidden="true"><i /><b /><em /></span>
-              <span className="theme-card__meta"><strong>{preset.name}</strong><small>{preset.mood}</small></span>
-              <span className="theme-card__check" aria-hidden="true">{ui.themeId === id ? '✓' : ''}</span>
-            </button>
+        <div className="theme-groups" role="radiogroup" aria-label="Color theme">
+          {THEME_GROUPS.map((group) => (
+            <div key={group.id} className="theme-group" role="group" aria-label={`${group.label} themes`}>
+              <p className="theme-group__label">{group.label}</p>
+              <div className="theme-grid">
+                {(Object.entries(THEMES) as [ThemeId, typeof THEMES[ThemeId]][]).filter(([, preset]) => preset.group === group.id).map(([id, preset]) => (
+                  <button key={id} type="button" role="radio" aria-checked={ui.themeId === id} title={`${preset.name} · ${preset.mood}`} className={`theme-card theme-card--${preset.group}${ui.themeId === id ? ' is-on' : ''}`} onClick={() => ui.setTheme(id)}>
+                    <span className="theme-card__preview" style={{ '--swatch-bg': preset.tokens.bgBase, '--swatch-panel': preset.tokens.bgElevated, '--swatch-primary': preset.tokens.accentPrimary, '--swatch-secondary': preset.tokens.accentSecondary } as React.CSSProperties} aria-hidden="true"><i /><b /><em /></span>
+                    <span className="theme-card__meta"><strong>{preset.name}</strong></span>
+                    <span className="theme-card__check" aria-hidden="true">{ui.themeId === id ? '✓' : ''}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
           ))}
         </div>
       </section>
+      <section className="panel appearance__knobs">
+        <h3>Knob finish</h3>
+        <div className="finish-picker" role="radiogroup" aria-label="Knob finish">
+          {(['auto', ...(Object.keys(APP_CONFIG.knobFinishes) as KnobFinish[])] as const).map((f) => {
+            const on = ui.knobFinish === f;
+            const shown: KnobFinish = f === 'auto' ? themeFinish : f;
+            return (
+              <button
+                key={f}
+                type="button"
+                role="radio"
+                aria-checked={on}
+                title={f === 'auto' ? `Auto: ${APP_CONFIG.knobFinishes[themeFinish].label} for this theme. Auto picks the metal that suits the theme's colors and changes with it; choose a finish to keep it on every theme.` : APP_CONFIG.knobFinishes[f].label}
+                className={`finish-picker__opt${on ? ' is-on' : ''}${f === 'auto' ? ' finish-picker__opt--auto' : ''}`}
+                onClick={() => ui.setKnobFinish(f)}
+              >
+                <KnobSwatch finish={shown} size={40} />
+                <span className="finish-picker__name">{f === 'auto' ? 'Auto' : APP_CONFIG.knobFinishes[f].label}</span>
+                {f === 'auto' && <small className="finish-picker__hint">{APP_CONFIG.knobFinishes[themeFinish].label}</small>}
+              </button>
+            );
+          })}
+        </div>
+      </section>
       <section className="panel appearance__accents">
-        <h3>Accent colors</h3>
-        <p className="small muted">Your custom accents update highlights, controls, meters, and visualizer details throughout VELIQ.</p>
+        <h3 title="Your custom accents update highlights, controls, meters, and visualizer details throughout VELIQ.">Accent colors</h3>
+        <div className="accent-fields">
         {(['accentPrimary', 'accentSecondary'] as const).map((k) => (
           <label key={k} className="field field--color">
             <span className="accent-label"><i className={`accent-label__dot accent-label__dot--${k}`} />{k === 'accentPrimary' ? 'Primary' : 'Secondary'}</span>
@@ -573,18 +593,8 @@ function AppearancePanel() {
             <span className="mono">{ui.theme[k]}</span>
           </label>
         ))}
-        <div className="appearance__footer">{ui.themeNotice && <p className="small notice">{ui.themeNotice}</p>}<button type="button" className="btn btn--small" onClick={ui.resetTheme}>Reset appearance</button></div>
-      </section>
-      <section className="panel">
-        <h3>Knob finish</h3>
-        <div className="finish-picker" role="radiogroup" aria-label="Knob finish">
-          {(Object.keys(APP_CONFIG.knobFinishes) as KnobFinish[]).map((f) => (
-            <button key={f} type="button" role="radio" aria-checked={ui.knobFinish === f} className={`finish-picker__opt${ui.knobFinish === f ? ' is-on' : ''}`} onClick={() => ui.setKnobFinish(f)}>
-              <KnobSwatch finish={f} size={68} />
-              <span>{APP_CONFIG.knobFinishes[f].label}</span>
-            </button>
-          ))}
         </div>
+        <div className="appearance__footer">{ui.themeNotice && <p className="small notice">{ui.themeNotice}</p>}<button type="button" className="btn btn--small" onClick={ui.resetTheme}>Reset appearance</button></div>
       </section>
       <section className="panel">
         <h3>Screen mode</h3>
@@ -602,7 +612,7 @@ function AppearancePanel() {
             </button>
           ))}
         </div>
-        <p className="small muted">Default mode locks the layout to a size derived from your display; resizing the window scales it instead of reflowing. The mini player keeps just the transport in a small window that stays on top (in a browser it is shown inside the page).</p>
+        <p className="small muted" title="Default mode locks the layout to a size derived from your display; resizing the window scales it instead of reflowing. The mini player keeps just the transport in a small window that stays on top (in a browser it is shown inside the page).">Default keeps a fixed layout sized to your display.</p>
       </section>
       <VuReferencePanel />
     </div>
@@ -619,66 +629,101 @@ const GROUP_LABELS: Record<CapabilityGroup, string> = {
   codec: 'Codecs',
 };
 
-function DiagnosticsPanel() {
+const SYSTEM_VIEWS = [
+  { id: 'health', label: 'Health' },
+  { id: 'engine', label: 'Engine' },
+  { id: 'capabilities', label: 'Capabilities' },
+] as const;
+type SystemView = (typeof SYSTEM_VIEWS)[number]['id'];
+
+/** System is three one-screen views instead of one long page. */
+function SystemPanel() {
+  const [view, setView] = useState<SystemView>('health');
+  const refreshCapabilities = useEngineStore((st) => st.refreshCapabilities);
+  useEffect(() => {
+    refreshCapabilities();
+  }, [refreshCapabilities]);
+  return (
+    <div className="system">
+      <nav className="studio__graph-nav" aria-label="System views">
+        <Tabs tabs={SYSTEM_VIEWS} active={view} onSelect={(id) => setView(id as SystemView)} ariaLabel="System views" level="graph" idPrefix="system" />
+      </nav>
+      <div className="system__body" role="tabpanel" id={`system-panel-${view}`} aria-labelledby={`system-tab-${view}`}>
+        {view === 'health' && <HealthPanel />}
+        {view === 'engine' && (
+          <div className="system-engine">
+            <DspPanel />
+            <SignalPathPanel />
+          </div>
+        )}
+        {view === 'capabilities' && <CapabilitiesPanel />}
+      </div>
+    </div>
+  );
+}
+
+function SignalPathPanel() {
+  const p = useEngineStore((st) => st.signalPath);
+  const hz = (v: number | null | undefined) => (v ? `${v} Hz` : 'not observable');
+  return (
+    <section className="panel">
+      <h3>Signal path</h3>
+      <ol className="path mono small">
+        <li>Source file: {hz(p?.sourceRate)}</li>
+        <li>
+          AudioContext: {hz(p?.contextRate)}
+          {p?.sourceRate && p.contextRate && p.sourceRate !== p.contextRate ? ' ⚠ resampled by the browser' : ''}
+        </li>
+        <li>VELIQ chain: {p?.chain ? `${p.chain.totalSamples} samples latency` : 'idle'}</li>
+        <li>OS mixer: shared (browser output always passes through the OS mixer; it may resample)</li>
+        <li>Device rate: {hz(p?.deviceRate)}</li>
+        <li>
+          Browser latency: base {p?.baseLatencySec != null ? `${(p.baseLatencySec * 1000).toFixed(1)} ms` : '—'} · output{' '}
+          {p?.outputLatencySec != null ? `${(p.outputLatencySec * 1000).toFixed(1)} ms` : 'not reported'}
+        </li>
+        <li>Telemetry: {p?.telemetry ?? '—'} · spectrum: {p?.spectrumSource ?? '—'}</li>
+      </ol>
+    </section>
+  );
+}
+
+function CapabilitiesPanel() {
   const s = useEngineStore(
     useShallow((st) => ({
-      signalPath: st.signalPath,
       capabilities: st.capabilities,
       refreshCapabilities: st.refreshCapabilities,
     })),
   );
-  useEffect(() => {
-    s.refreshCapabilities();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  const p = s.signalPath;
   const groups = Object.keys(GROUP_LABELS) as CapabilityGroup[];
-  const hz = (v: number | null | undefined) => (v ? `${v} Hz` : 'not observable');
   return (
-    <div className="diagnostics">
-      <section className="panel">
-        <h3>Signal path</h3>
-        <ol className="path mono small">
-          <li>Source file: {hz(p?.sourceRate)}</li>
-          <li>
-            AudioContext: {hz(p?.contextRate)}
-            {p?.sourceRate && p.contextRate && p.sourceRate !== p.contextRate ? ' ⚠ resampled by the browser' : ''}
-          </li>
-          <li>VELIQ chain: {p?.chain ? `${p.chain.totalSamples} samples latency` : 'idle'}</li>
-          <li>OS mixer: shared (browser output always passes through the OS mixer; it may resample)</li>
-          <li>Device rate: {hz(p?.deviceRate)}</li>
-          <li>
-            Browser latency: base {p?.baseLatencySec != null ? `${(p.baseLatencySec * 1000).toFixed(1)} ms` : '—'} · output{' '}
-            {p?.outputLatencySec != null ? `${(p.outputLatencySec * 1000).toFixed(1)} ms` : 'not reported'}
-          </li>
-          <li>Telemetry: {p?.telemetry ?? '—'} · spectrum: {p?.spectrumSource ?? '—'}</li>
-        </ol>
+    <section className="panel caps-panel">
+      <header className="caps-panel__head">
+        <h3>Capabilities</h3>
+        <span className="small muted">Hover an item for how it was detected.</span>
+        <span className="spacer" />
         <button type="button" className="btn btn--small" onClick={s.refreshCapabilities}>
           Re-probe
         </button>
-      </section>
-      {groups.map((g) => (
-        <section key={g} className="panel">
-          <h3>{GROUP_LABELS[g]}</h3>
-          <table className="table table--compact caps">
-            <tbody>
-              {s.capabilities
-                .filter((c) => c.group === g)
-                .map((c) => (
-                  <tr key={c.id} data-cap={c.id}>
-                    <td>{c.label}</td>
-                    <td>
-                      <CapabilityBadge status={c.status} />
-                    </td>
-                    <td className="small muted">
-                      {c.detail} <span className="mono">[{c.detectedBy}]</span>
-                    </td>
-                  </tr>
+      </header>
+      <div className="caps-grid">
+        {groups.map((g) => {
+          const items = s.capabilities.filter((c) => c.group === g);
+          if (items.length === 0) return null;
+          return (
+            <div key={g} className="caps-group">
+              <p className="caps-group__label">{GROUP_LABELS[g]}</p>
+              <ul className="caps-list">
+                {items.map((c) => (
+                  <li key={c.id} data-cap={c.id} title={`${c.detail} [${c.detectedBy}]`}>
+                    <span className="caps-list__label">{c.label}</span>
+                    <CapabilityBadge status={c.status} title={`${c.detail} [${c.detectedBy}]`} />
+                  </li>
                 ))}
-            </tbody>
-          </table>
-        </section>
-      ))}
-    </div>
+              </ul>
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }

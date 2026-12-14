@@ -22,6 +22,7 @@ Signal path: **source → sample-rate conversion when required or enabled → vo
 - Machined metal knobs in Brushed Silver, Champagne Gold or Titanium (Settings → Appearance)
 - Real PCM playback in an AudioWorklet engine (sample-accurate seek, A-B loop, click-free pause, seek, track ends and skips)
 - Latency-compensated A/B with optional matching of normalization gain. Original bypasses peak protection.
+- Sound processing suite: parametric EQ, AutoEq headphone correction, imported Equalizer APO style headphone/speaker/room correction filters, headphone crossfeed, tone and balance, loudness compensation, normalization, and true-peak protection. Convolution/FIR room correction is not supported yet.
 - `<HardwareKnob />` and `<HardwareMeter />`: peak/RMS LED bars with peak-hold and clip LEDs, analog VU needle, limiter gain-reduction readout
 - **Analyze** tab: log-frequency spectrogram, waveform, signal path
 - Container metadata (WAV, AIFF, FLAC, MP3, Ogg, MP4/M4A), BS.1770-4 loudness, LRA, true peak and crest factor, computed in a worker

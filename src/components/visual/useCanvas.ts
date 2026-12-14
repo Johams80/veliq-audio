@@ -52,6 +52,9 @@ export interface ThemeColors {
   secondary: string;
   text: string;
   muted: string;
+  line: string;
+  danger: string;
+  warn: string;
 }
 
 let cachedColors: ThemeColors | null = null;
@@ -69,12 +72,15 @@ export function themeColors(): ThemeColors {
   const cs = getComputedStyle(document.documentElement);
   const v = (n: string, f: string) => cs.getPropertyValue(n).trim() || f;
   cachedColors = {
-    base: v('--bg-base', '#0A0B0E'),
-    elevated: v('--bg-elevated', '#12151C'),
-    primary: v('--accent-primary', '#00E5FF'),
-    secondary: v('--accent-secondary', '#8B5CF6'),
-    text: v('--text-primary', '#E8ECF4'),
-    muted: v('--text-muted', '#8A93A6'),
+    base: v('--bg-base', '#0B0C0F'),
+    elevated: v('--bg-elevated', '#14161B'),
+    primary: v('--accent-primary', '#22D3EE'),
+    secondary: v('--accent-secondary', '#8B7CF6'),
+    text: v('--text-primary', '#ECEEF3'),
+    muted: v('--text-muted', '#8E95A3'),
+    line: v('--line', 'rgba(236, 238, 243, 0.08)'),
+    danger: v('--danger', '#FF4D6A'),
+    warn: v('--warn', '#FFC857'),
   };
   return cachedColors;
 }

@@ -1,8 +1,8 @@
 /**
  * Headphone correction from AutoEq (github.com/jaakkopasanen/AutoEq, MIT licence): measured
  * frequency responses of thousands of headphones, each with a parametric EQ that brings it to
- * a neutral target. VELIQ downloads the index and the chosen headphone's ParametricEQ.txt on
- * demand, or reads a ParametricEQ.txt exported from autoeq.app.
+ * a neutral target. VELIQ downloads the index and selected profile on demand. The same
+ * Equalizer APO style parser also accepts user-provided parametric filters for speakers and rooms.
  */
 import type { EqBand, EqBandKind } from './parametricEq';
 

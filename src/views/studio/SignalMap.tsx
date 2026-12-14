@@ -366,12 +366,11 @@ export function SignalDetails() {
     <div className="signal-details">
       <section className="card signal-details__card">
         <header className="card__head">
-          <span className="eyebrow">Source integrity</span>
+          <span className="eyebrow" title="Device sample identity is unverified. Same-rate tracks transition gaplessly; declick ramps apply on play, pause, seek, loop, and unqueued track ends.">Source integrity</span>
         </header>
         <p className={`signal-details__verdict${hasPathLimits ? ' is-no' : ' is-yes'}`}>
           {!t ? 'Load a track to inspect its output path.' : hasPathLimits ? 'Review the active path and output limits.' : 'The reported path is consistent with source-rate playback.'}
         </p>
-        <p className="small muted">Device sample identity is unverified. Same-rate tracks transition gaplessly; declick ramps apply on play, pause, seek, loop, and unqueued track ends.</p>
         <ul className="signal-details__list">
           {checks.map((c) => (
             <li key={c.label} className={c.ok ? 'is-ok' : 'is-change'}>

@@ -31,7 +31,7 @@ fn kaiser_sinc(t: f64, cutoff: f64, half: f64, i0b: f64) -> f64 {
 /// Polyphase coefficients for integer-factor upsampling: the same Kaiser-windowed sinc as
 /// `resample_f64`, exact (no table interpolation). Returns (k, phases): output n·l + p sits at
 /// input position n + p/l and uses inputs n-k+1 ..= n+k.
-fn polyphase(l: usize) -> (usize, Vec<Vec<f64>>) {
+pub(crate) fn polyphase(l: usize) -> (usize, Vec<Vec<f64>>) {
     let cutoff = 0.97; // relative to the input Nyquist
     let half = ZERO_CROSSINGS as f64 / cutoff;
     let k = half.ceil() as usize; // taps on each side

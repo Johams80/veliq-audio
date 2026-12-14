@@ -45,7 +45,7 @@ fn track(l: Vec<f32>, r: Vec<f32>) -> Arc<Track> {
 }
 
 fn track_f64(l: Vec<f64>, r: Vec<f64>) -> Arc<Track> {
-    Arc::new(Track { channels: vec![l, r], sample_rate: SR as u32 })
+    Arc::new(Track::new(vec![l, r], SR as u32))
 }
 
 fn render(e: &mut Engine, rec: &mut Rec, blocks: usize, mut each: impl FnMut(usize, &mut Engine)) -> (Vec<f32>, Vec<f32>) {
@@ -424,4 +424,192 @@ fn digital_mute_reaches_exact_silence_without_a_hardware_control() {
     let (left, right) = render_f64(&mut e, &mut rec, 150);
     assert_eq!(left[left.len() - 1], 0.0);
     assert_eq!(right[right.len() - 1], 0.0);
+}
+
+// ---- streaming (progressive decode) ------------------------------------------------------
+
+#[test]
+fn streaming_track_plays_bit_exact_while_it_is_still_being_decoded() {
+    let x: Vec<f64> = noise(B * 300, 0.2, 11).into_iter().map(f64::from).collect();
+    let (t, mut w) = Track::streaming(2, x.len(), x.len(), SR as u32);
+    // Only the first ~0.1 s is decoded when playback starts.
+    let mut written = B * 30;
+    w.append(&[&x[..written], &x[..written]]);
+    let mut e = Engine::new(cfg());
+    e.load(t);
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    let (mut ol, mut or) = (Vec::new(), Vec::new());
+    let (mut bl, mut br) = ([0f64; B], [0f64; B]);
+    for _ in 0..400 {
+        // The decoder stays ahead of playback, a block at a time.
+        if written < x.len() {
+            let to = (written + B * 2).min(x.len());
+            w.append(&[&x[written..to], &x[written..to]]);
+            written = to;
+        }
+        e.render_f64(&mut bl, &mut br, &mut rec);
+        ol.extend_from_slice(&bl);
+        or.extend_from_slice(&br);
+    }
+    drop(w); // decoding finished
+    let mut bl2 = [0f64; B];
+    let mut br2 = [0f64; B];
+    for _ in 0..10 {
+        e.render_f64(&mut bl2, &mut br2, &mut rec);
+    }
+    let lat = e.latency_samples();
+    let from = (0.004 * SR).round() as usize + 2;
+    for i in from..x.len() - from - lat {
+        assert_eq!(ol[i + lat], x[i], "L {i}");
+        assert_eq!(or[i + lat], x[i], "R {i}");
+    }
+    assert_eq!(rec.ended, 1, "ends once, after the decoder finished");
+}
+
+#[test]
+fn catching_up_with_the_decoder_holds_position_instead_of_ending() {
+    let x = vec![0.25f64; B * 200];
+    let (t, mut w) = Track::streaming(1, x.len(), x.len(), SR as u32);
+    w.append(&[&x[..B * 20]]);
+    let mut e = Engine::new(cfg());
+    e.load(t);
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    render_f64(&mut e, &mut rec, 40);
+    assert_eq!(rec.ended, 0, "not the end: the decoder is just behind");
+    assert!(e.is_playing());
+    assert_eq!(e.position(), B * 20, "position waits at the decoded frontier");
+    w.append(&[&x[B * 20..]]);
+    let (l, _) = render_f64(&mut e, &mut rec, 20);
+    assert!(l.iter().any(|&v| v != 0.0), "plays again once frames arrive");
+    assert!(e.position() > B * 20);
+    drop(w);
+    render_f64(&mut e, &mut rec, 200);
+    assert_eq!(rec.ended, 1);
+}
+
+#[test]
+fn seeking_past_the_decoded_part_plays_from_there_once_it_arrives() {
+    let x: Vec<f64> = (0..B * 100).map(|i| i as f64 / (B * 100) as f64 * 0.5).collect();
+    let (t, mut w) = Track::streaming(2, x.len(), x.len(), SR as u32);
+    w.append(&[&x[..B * 10], &x[..B * 10]]);
+    let mut e = Engine::new(cfg());
+    e.load(t.clone());
+    e.seek(B * 60);
+    assert_eq!(e.position(), B * 60, "not clamped to the decoded part");
+    e.snap();
+    e.play();
+    let mut rec = Rec::default();
+    render_f64(&mut e, &mut rec, 5);
+    assert_eq!(e.position(), B * 60, "waits for the decoder");
+    w.append(&[&x[B * 10..], &x[B * 10..]]);
+    render_f64(&mut e, &mut rec, 5);
+    assert!(e.position() > B * 60);
+    assert_eq!(t.expected_len(), x.len());
+}
+
+#[test]
+fn a_track_longer_than_its_reservation_keeps_what_fits_and_reports_it() {
+    let (t, mut w) = Track::streaming(2, 100, 80, SR as u32);
+    let a = vec![0.1f64; 150];
+    assert_eq!(w.append(&[&a, &a]), 100);
+    assert_eq!(w.append(&[&a, &a]), 0);
+    let t2 = w.finish();
+    assert!(Arc::ptr_eq(&t, &t2));
+    assert!(t.is_complete());
+    assert_eq!(t.len(), 100);
+    assert_eq!(t.expected_len(), 100);
+}
+
+#[test]
+fn mono_streaming_track_feeds_both_sides() {
+    let (t, mut w) = Track::streaming(1, 10, 10, SR as u32);
+    let a: Vec<f64> = (0..10).map(|i| i as f64).collect();
+    w.append(&[&a]);
+    assert_eq!(t.channel(1), &a[..]);
+    assert_eq!(t.channel_count(), 1);
+}
+
+// ---- real-time upsampling (on-demand view) ---------------------------------------------------
+
+fn noise64(n: usize, seed: u32) -> Vec<f64> {
+    noise(n, 0.5, seed).into_iter().map(f64::from).collect()
+}
+
+#[test]
+fn upsampled_view_is_bit_identical_to_the_offline_converter() {
+    use veliq_core::resample::resample_f64;
+    for l in [2usize, 4, 8] {
+        let x = noise64(5_000, 7 + l as u32);
+        let y = noise64(5_000, 99 + l as u32);
+        let src = Arc::new(Track::new(vec![x.clone(), y.clone()], 44_100));
+        let view = Track::upsampled(src, l);
+        let ox = resample_f64(&x, 44_100, 44_100 * l as u32);
+        let oy = resample_f64(&y, 44_100, 44_100 * l as u32);
+        assert_eq!(view.len(), ox.len());
+        assert_eq!(view.sample_rate, 44_100 * l as u32);
+        for i in 0..ox.len() {
+            assert_eq!(view.sample_at(0, i).to_bits(), ox[i].to_bits(), "x{l} L {i}");
+            assert_eq!(view.sample_at(1, i).to_bits(), oy[i].to_bits(), "x{l} R {i}");
+        }
+        assert_eq!(view.true_peak(), Track::new(vec![ox, oy], 44_100 * l as u32).true_peak(), "x{l} true peak");
+    }
+}
+
+#[test]
+fn upsampled_view_of_a_decoding_track_only_exposes_finished_samples() {
+    use veliq_core::resample::resample_f64;
+    let x = noise64(4_000, 5);
+    let full = resample_f64(&x, 44_100, 88_200);
+    let (src, mut w) = Track::streaming(1, x.len(), x.len(), 44_100);
+    let view = Track::upsampled(src, 2);
+    w.append(&[&x[..1_000]]);
+    let n = view.len();
+    assert!(n > 0 && n < 2_000, "holds back the filter's look-ahead: {n}");
+    for i in 0..n {
+        assert_eq!(view.sample_at(0, i).to_bits(), full[i].to_bits(), "{i}");
+    }
+    assert!(!view.is_complete());
+    assert_eq!(view.expected_len(), 8_000);
+    w.append(&[&x[1_000..]]);
+    drop(w);
+    assert!(view.is_complete());
+    assert_eq!(view.len(), full.len());
+    for i in 0..full.len() {
+        assert_eq!(view.sample_at(0, i).to_bits(), full[i].to_bits(), "{i}");
+    }
+}
+
+#[test]
+fn engine_plays_the_view_exactly_like_a_pre_converted_track_including_seeks() {
+    use veliq_core::resample::resample_f64;
+    let x = noise64(B * 120, 21);
+    let y = noise64(B * 120, 22);
+    let converted = Arc::new(Track::new(vec![resample_f64(&x, 44_100, 88_200), resample_f64(&y, 44_100, 88_200)], 88_200));
+    let view = Arc::new(Track::upsampled(Arc::new(Track::new(vec![x, y], 44_100)), 2));
+    let run = |t: Arc<Track>| {
+        let mut c = cfg();
+        c.sample_rate = 88_200.0;
+        let mut e = Engine::new(c);
+        e.set_tone(ToneSettings { bass_db: 3.0, treble_db: -2.0, balance: 0.1 });
+        e.load(t);
+        e.snap();
+        e.play();
+        let mut rec = Rec::default();
+        let (mut l1, mut r1) = render_f64(&mut e, &mut rec, 60);
+        e.seek(B * 150);
+        let (l2, r2) = render_f64(&mut e, &mut rec, 40);
+        l1.extend(l2);
+        r1.extend(r2);
+        (l1, r1)
+    };
+    let (al, ar) = run(converted);
+    let (bl, br) = run(view);
+    for i in 0..al.len() {
+        assert_eq!(al[i].to_bits(), bl[i].to_bits(), "L {i}");
+        assert_eq!(ar[i].to_bits(), br[i].to_bits(), "R {i}");
+    }
 }

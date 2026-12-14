@@ -133,7 +133,7 @@ function drawBars(ctx: CanvasRenderingContext2D, w: number, h: number, m: Master
       const yy = bottom - (i + 1) * segH;
       const lit = ch.peakDb >= segTopDb - (M.topDb - M.floorDb) / segs;
       const rmsLit = ch.rmsDb >= segTopDb - (M.topDb - M.floorDb) / segs;
-      const zone = segTopDb > 0 ? '#ff3b5c' : segTopDb > -9 ? '#ffd166' : c.primary;
+      const zone = segTopDb > 0 ? c.danger : segTopDb > -9 ? c.warn : c.primary;
       ctx.globalAlpha = lit ? (rmsLit ? 1 : 0.55) : 0.08;
       ctx.fillStyle = rmsLit ? zone : lit ? zone : c.muted;
       ctx.fillRect(x, yy + 1, barW, segH - 1.5);
@@ -143,10 +143,10 @@ function drawBars(ctx: CanvasRenderingContext2D, w: number, h: number, m: Master
     ctx.fillStyle = c.secondary;
     ctx.fillRect(x, y(ch.rmsDb) - 1, barW, 2);
     // peak hold
-    ctx.fillStyle = ch.hold.value > 0 ? '#ff3b5c' : c.text;
+    ctx.fillStyle = ch.hold.value > 0 ? c.danger : c.text;
     ctx.fillRect(x, y(ch.hold.value) - 1, barW, 2);
     // clip LED
-    ctx.fillStyle = ch.clipped ? '#ff3b5c' : 'rgba(255,59,92,0.15)';
+    ctx.fillStyle = ch.clipped ? c.danger : 'rgba(255, 77, 106, 0.15)';
     ctx.fillRect(x, 2, barW, 9);
     hits.push({ x, y: 2, w: barW, h: 9 });
   }

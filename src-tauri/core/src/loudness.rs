@@ -230,13 +230,18 @@ pub fn quick_scan(channels_in: &[&[f32]], fs: f64) -> QuickScan {
 /// Fast pre-playback scan on 64-bit float PCM.
 pub fn quick_scan_f64(channels_in: &[&[f64]], fs: f64) -> QuickScan {
     let length = channels_in.first().map_or(0, |c| c.len());
-    let (integrated, _) = block_powers(channels_in, fs, false);
-    let gated = gated_mean_power(&integrated, -10.0);
+    // Loudness blocks run on their own thread while the (internally parallel) true-peak scans run.
+    let (gated, true_peak) = std::thread::scope(|s| {
+        let loud = s.spawn(|| {
+            let (integrated, _) = block_powers(channels_in, fs, false);
+            gated_mean_power(&integrated, -10.0)
+        });
+        let tp = channels_in.iter().map(|ch| measure_true_peak_f64(ch, 4)).fold(0.0f64, f64::max);
+        (loud.join().unwrap_or(0.0), tp)
+    });
     let (mut peak, mut clipped, mut events) = (0.0f64, 0u64, 0u64);
-    let mut true_peak = 0.0f64;
     const FULL: f64 = 0.9999;
     for ch in channels_in {
-        true_peak = true_peak.max(measure_true_peak_f64(ch, 4));
         let mut run = 0u64;
         for &v in ch.iter() {
             let a = v.abs();

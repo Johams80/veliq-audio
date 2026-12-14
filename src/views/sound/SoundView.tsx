@@ -6,7 +6,7 @@ import { HardwareKnob } from '../../components/hardware/HardwareKnob';
 import { HardwareMeter } from '../../components/hardware/HardwareMeter';
 import { PresetSelector } from '../../components/hardware/PresetSelector';
 import { CEILING_PRESETS, MODE_PRESETS, TARGET_PRESETS } from '../../components/hardware/presets';
-import { Artwork, qualityText } from '../../components/transport/PlaybackControls';
+import { qualityText } from '../../components/transport/PlaybackControls';
 import { ClipChip, GainStagingStrip } from '../../components/sound/GainStagingStrip';
 import { useVuReference } from '../../state/useVuReference';
 import { OnOff } from '../../components/controls/OnOff';
@@ -58,28 +58,21 @@ function SoundLevelsView() {
 
   return (
     <div className="sound">
-      <header className="hero card">
-        <Artwork url={track?.artworkUrl ?? null} size={64} alt="" />
-        <div className="hero__text">
-          <h2 className="hero__title">{m ? (m.title ?? track?.fileName.replace(/\.[^.]+$/, '')) : 'Nothing playing'}</h2>
-          <div className="np-artist">{m ? [m.artist ?? 'Unknown artist', m.album].filter(Boolean).join(' · ') : track ? 'Unknown artist' : 'Controls apply to whatever you play next.'}</div>
-          {m && (
-            <div className="np-chips">
-              <span className={`chip chip--${m.lossless ? 'lossless' : 'lossy'}`}>{m.lossless ? 'Lossless' : 'Lossy'}</span>
-              <span className="chip mono">{qualityText(m)}</span>
-              {lufs && <span className="chip mono">{`${lufs.integratedLufs.toFixed(1)} LUFS · LRA ${lufs.loudnessRangeLu.toFixed(1)}`}</span>}
-              <ClipChip />
-            </div>
-          )}
-        </div>
-      </header>
-
       <section className="card levels">
         <header className="card__head">
           <span className="eyebrow">Levels</span>
           <span className="chip mono">
             0 VU = {vu.dbfs} dBFS{vu.auto ? ' · auto' : ''}
           </span>
+          {/* What is playing is shown in the player bar; its quality and loudness stay visible here. */}
+          {m && (
+            <>
+              <span className={`chip chip--${m.lossless ? 'lossless' : 'lossy'}`}>{m.lossless ? 'Lossless' : 'Lossy'}</span>
+              <span className="chip mono">{qualityText(m)}</span>
+              {lufs && <span className="chip mono">{`${lufs.integratedLufs.toFixed(1)} LUFS · LRA ${lufs.loudnessRangeLu.toFixed(1)}`}</span>}
+              <ClipChip />
+            </>
+          )}
           <span className="spacer" />
           <GainStagingStrip />
         </header>
@@ -138,10 +131,14 @@ function SoundLevelsView() {
                 <span className="muted small">Mode</span>
                 <PresetSelector label="Normalize mode" value={normalize.mode} options={MODE_PRESETS} onChange={(v) => setNormalize({ mode: v })} disabled={!normalize.enabled} />
                 {normalize.mode === 'target' && (
-                  <>
+                  <label className="target-pick">
                     <span className="muted small">Target</span>
-                    <PresetSelector label="Normalize target (LUFS)" value={normalize.targetLufs} options={TARGET_PRESETS} onChange={(v) => setNormalize({ targetLufs: v })} disabled={!normalize.enabled} />
-                  </>
+                    <select className="select select--compact mono" aria-label="Normalize target (LUFS)" value={normalize.targetLufs} onChange={(e) => setNormalize({ targetLufs: Number(e.target.value) })} disabled={!normalize.enabled}>
+                      {TARGET_PRESETS.map((o) => (
+                        <option key={o.value} value={o.value}>{`${o.label} LUFS · ${o.hint ?? ''}`}</option>
+                      ))}
+                    </select>
+                  </label>
                 )}
               </div>
             </div>
@@ -158,7 +155,7 @@ function SoundLevelsView() {
 
             </div>
           </div>
-          <p className="muted small">Target applies gain up to the chosen loudness where measured headroom allows. Max clean uses the available true-peak headroom. The limiter catches peaks from optional processing.</p>
+          <p className="muted small">Target brings every song to the chosen loudness; the limiter holds any peaks that would pass the ceiling. Max clean never limits: each song as loud as its own peaks allow.</p>
         </section>
       </div>
     </div>
@@ -177,7 +174,9 @@ function normalizeSummary(n: EngineState['normalize'], st: EngineState['staging'
   let target = '';
   if (st.headroomLimited) {
     const peaks = st.truePeakDbtp !== null ? ` (peaks already at ${st.truePeakDbtp > 0 ? '+' : ''}${st.truePeakDbtp.toFixed(1)} dBTP)` : '';
-    target = ` · short of ${n.targetLufs} LUFS: no clean headroom left${peaks}`;
+    target = n.gainDb >= 17.95
+      ? ` · short of ${n.targetLufs} LUFS: +18 dB is the most VELIQ adds`
+      : ` · short of ${n.targetLufs} LUFS: the limiter is off, so gain stops at the clean headroom${peaks}`;
   }
   const limiting = st.limitingDb > 0.05 ? ` · limiter holds ${st.limitingDb.toFixed(1)} dB of overs` : '';
   return `${st.sourceLufs.toFixed(1)} → ${(st.expectedLufs ?? st.sourceLufs).toFixed(1)} LUFS (${g})${target}${limiting}`;

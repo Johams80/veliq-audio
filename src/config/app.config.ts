@@ -130,7 +130,11 @@ export const APP_CONFIG = {
     silver: { label: 'Brushed Silver', highlight: '#FBFCFE', light: '#DCE0E6', mid: '#AEB4BD', dark: '#737A84', edge: '#3E434B' },
     gold: { label: 'Champagne Gold', highlight: '#FFF6DA', light: '#F1D287', mid: '#C99D45', dark: '#8C6626', edge: '#4A3412' },
     titanium: { label: 'Titanium', highlight: '#CDD3DC', light: '#909AA6', mid: '#5F6874', dark: '#3A4049', edge: '#1D2127' },
+    rose: { label: 'Rose Gold', highlight: '#FFF1EC', light: '#F2C3B4', mid: '#D3907E', dark: '#9A5F52', edge: '#4E2D27' },
+    copper: { label: 'Copper', highlight: '#FFE9D6', light: '#E9A36F', mid: '#B8683A', dark: '#7E4122', edge: '#3E1F10' },
+    cobalt: { label: 'Cobalt', highlight: '#E3ECFF', light: '#8FA9E8', mid: '#4F6FC0', dark: '#2E4483', edge: '#152043' },
   },
+  /** Fallback finish when nothing else applies. The user default is `auto` (follows the theme). */
   defaultKnobFinish: 'silver',
 
   meter: {

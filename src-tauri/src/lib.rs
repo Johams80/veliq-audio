@@ -79,7 +79,7 @@ impl AppState {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScanOut {
     true_peak_dbtp: Option<f64>,
@@ -100,11 +100,28 @@ struct LoadReply {
     duration_sec: f64,
     bit_depth: Option<u32>,
     codec: String,
-    scan: ScanOut,
-    /// Min/max overview per channel: [min0, max0, min1, max1, ...].
+    /// None while the track is still decoding: it arrives with the `veliq://decoded` event.
+    scan: Option<ScanOut>,
+    /// Min/max overview per channel: [min0, max0, min1, max1, ...] (empty while decoding).
     waveform: Vec<Vec<f32>>,
     waveform_buckets: usize,
+    /// False when playback started before the whole file was decoded (`frames`/`duration_sec` are then the header's estimate).
+    complete: bool,
     output: OutputInfo,
+}
+
+/// The rest of a progressively decoded track is in: exact length, pre-scan and waveform.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DecodedEvent {
+    track_id: u64,
+    frames: usize,
+    duration_sec: f64,
+    scan: ScanOut,
+    waveform: Vec<Vec<f32>>,
+    waveform_buckets: usize,
+    /// Set if decoding stopped early (damaged file); what was decoded still plays.
+    error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -156,6 +173,20 @@ struct TelemetryEvent {
     overruns: u32,
     worst_callback_ratio: f32,
 }
+
+fn scan_out(scan: &veliq_core::loudness::QuickScan) -> ScanOut {
+    ScanOut {
+        true_peak_dbtp: finite(scan.true_peak_dbtp),
+        integrated_lufs: finite(scan.integrated_lufs),
+        sample_peak_dbfs: scan.sample_peak_dbfs,
+        clipped_samples: scan.clipped_samples,
+        clip_events: scan.clip_events,
+        duration_sec: scan.duration_sec,
+    }
+}
+
+/// Decoded audio needed before playback starts (the rest keeps decoding in the background).
+const START_SECONDS: f64 = 0.5;
 
 fn finite(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
@@ -216,8 +247,15 @@ fn begin_load(state: State<'_, AppState>) -> u64 {
 }
 
 /// Body: the raw file bytes. Headers: x-track-id, x-ext (file extension hint), x-buckets, x-crossfade-ms.
+///
+/// Playback starts after the first ~0.5 s is decoded, like any player: the rest decodes on a
+/// background thread straight into the playing track, then `veliq://decoded` delivers the exact
+/// length, the pre-scan and the waveform, and the full analysis follows. The file is decoded whole
+/// first when `x-full-decode: 1` asks for it (normalize needs the exact peak before the first sample)
+/// or when its container does not announce a length (rare: e.g. MP3 without a Xing/LAME header).
 #[tauri::command]
 async fn load_track(
+    app: AppHandle,
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<LoadReply, String> {
@@ -244,66 +282,160 @@ async fn load_track(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0)
         .min(15_000);
+    // The webview asks for the whole file first when the normalize gain must be exact from the first sample.
+    let full_decode = header(&request, "x-full-decode") == Some("1");
     let ctl = state.ctl.lock().map_err(|_| "engine unavailable")?.clone();
     let analysis = state.analysis.clone();
     let gen = analysis.next_gen();
     let decode_slot = state.decode_slot.clone().lock_owned().await;
     tauri::async_runtime::spawn_blocking(move || -> Result<LoadReply, String> {
-        let _decode_slot = decode_slot;
         if generation != latest_load.load(Ordering::Acquire) {
             return Err("load superseded".into());
         }
-        let d = decode::decode(bytes, ext.as_deref())?;
-        let fs = d.sample_rate as f64;
-        let frames = d.channels[0].len();
-        let (scan, waveform) = {
-            let views: Vec<&[f64]> = d.channels.iter().map(|c| c.as_slice()).collect();
-            (quick_scan_f64(&views, fs), waveform_peaks_f64(&views, buckets))
+        let mut dec = decode::Decoder::open(bytes, ext.as_deref())?;
+        let fs = dec.sample_rate as f64;
+        let load = |track: Arc<Track>| -> Result<OutputInfo, String> {
+            let (tx, rx) = mpsc::channel();
+            ctl.send(Ctl::Load {
+                generation,
+                track_id,
+                track,
+                crossfade_ms,
+                // Normalize needs the exact playback peak before the first sample (an upsampled
+                // track's differs slightly from the file's): measure it before replying.
+                peak_now: full_decode,
+                reply: tx,
+            })
+            .map_err(|_| "engine stopped")?;
+            // Generous: an output that must convert the track's rate waits for the full decode.
+            let loaded = rx
+                .recv_timeout(Duration::from_secs(300))
+                .map_err(|_| "output did not answer")??;
+            Ok(loaded.output)
         };
-        let track = Arc::new(Track {
-            channels: d.channels,
-            sample_rate: d.sample_rate,
-        });
-        let (tx, rx) = mpsc::channel();
-        ctl.send(Ctl::Load {
-            generation,
-            track_id,
-            track: track.clone(),
-            crossfade_ms,
-            reply: tx,
-        })
-        .map_err(|_| "engine stopped")?;
-        let loaded = rx
-            .recv_timeout(Duration::from_secs(60))
-            .map_err(|_| "output did not answer")??;
 
-        // Full analysis (true peak, LRA) on a single background worker; skipped if a newer track started loading.
-        analysis.submit(AnalysisJob {
-            gen,
-            track_id,
-            track,
-            true_peak_dbtp: scan.true_peak_dbtp,
-        });
+        let Some(hint) = dec.frames_hint.map(|n| n as usize).filter(|_| !full_decode) else {
+            // Whole file first: asked for, or the container does not announce its length.
+            let _decode_slot = decode_slot;
+            let d = decode::decode_rest(&mut dec, Vec::new())?;
+            let frames = d.channels[0].len();
+            let source_channels = d.source_channels;
+            let (scan, waveform) = {
+                let views: Vec<&[f64]> = d.channels.iter().map(|c| c.as_slice()).collect();
+                (quick_scan_f64(&views, fs), waveform_peaks_f64(&views, buckets))
+            };
+            let track = Arc::new(Track::new(d.channels, d.sample_rate));
+            let output = load(track.clone())?;
+            analysis.submit(AnalysisJob { gen, track_id, track, true_peak_dbtp: scan.true_peak_dbtp });
+            return Ok(LoadReply {
+                track_id,
+                sample_rate: d.sample_rate,
+                channels: source_channels,
+                frames,
+                duration_sec: frames as f64 / fs,
+                bit_depth: d.bit_depth,
+                codec: d.codec,
+                scan: Some(scan_out(&scan)),
+                waveform,
+                waveform_buckets: buckets,
+                complete: true,
+                output,
+            });
+        };
 
+        // Progressive: reserve the announced length (+2 % and 10 s of slack), decode the start, play.
+        let mut block = Vec::new();
+        if !dec.next_block(&mut block)? {
+            return Err("the file contains no decodable audio".into());
+        }
+        let capacity = hint + hint / 50 + dec.sample_rate as usize * 10;
+        let (track, mut writer) = Track::streaming(block.len(), capacity, hint, dec.sample_rate);
+        let push = |writer: &mut veliq_core::TrackWriter, block: &[Vec<f64>]| -> bool {
+            let views: Vec<&[f64]> = block.iter().map(Vec::as_slice).collect();
+            let offered = views.iter().map(|c| c.len()).min().unwrap_or(0);
+            writer.append(&views) == offered
+        };
+        push(&mut writer, &block);
+        let start_frames = (fs * START_SECONDS) as usize;
+        let mut more = true;
+        while more && writer.len() < start_frames {
+            more = dec.next_block(&mut block)?;
+            if more {
+                push(&mut writer, &block);
+            }
+        }
+        let source_channels = dec.source_channels;
+        let sample_rate = dec.sample_rate;
+        let bit_depth = dec.bit_depth;
+        let codec = dec.codec.clone();
+
+        // The rest decodes on its own thread (started before the output may wait for it).
+        let app_bg = app.clone();
+        let latest_bg = latest_load.clone();
+        let analysis_bg = analysis.clone();
+        std::thread::Builder::new()
+            .name("veliq-decode".into())
+            .spawn(move || {
+                let _decode_slot = decode_slot;
+                let mut error = None;
+                let mut block = Vec::new();
+                while more {
+                    if generation != latest_bg.load(Ordering::Acquire) {
+                        break; // another track was loaded: stop spending CPU on this one
+                    }
+                    match dec.next_block(&mut block) {
+                        Ok(true) => {
+                            if !push(&mut writer, &block) {
+                                error = Some("the file is longer than its header says; the extra audio was not loaded".to_string());
+                                break;
+                            }
+                        }
+                        Ok(false) => more = false,
+                        Err(e) => {
+                            error = Some(e);
+                            more = false;
+                        }
+                    }
+                }
+                let track = writer.finish();
+                if generation != latest_bg.load(Ordering::Acquire) {
+                    return;
+                }
+                let frames = track.len();
+                let (scan, waveform) = {
+                    let views = track.channels();
+                    (quick_scan_f64(&views, fs), waveform_peaks_f64(&views, buckets))
+                };
+                let _ = app_bg.emit(
+                    "veliq://decoded",
+                    DecodedEvent {
+                        track_id,
+                        frames,
+                        duration_sec: frames as f64 / fs,
+                        scan: scan_out(&scan),
+                        waveform,
+                        waveform_buckets: buckets,
+                        error,
+                    },
+                );
+                analysis_bg.submit(AnalysisJob { gen, track_id, track, true_peak_dbtp: scan.true_peak_dbtp });
+            })
+            .map_err(|e| format!("could not start the decoder: {e}"))?;
+
+        let output = load(track)?;
         Ok(LoadReply {
             track_id,
-            sample_rate: d.sample_rate,
-            channels: d.source_channels,
-            frames,
-            duration_sec: frames as f64 / fs,
-            bit_depth: d.bit_depth,
-            codec: d.codec,
-            scan: ScanOut {
-                true_peak_dbtp: finite(scan.true_peak_dbtp),
-                integrated_lufs: finite(scan.integrated_lufs),
-                sample_peak_dbfs: scan.sample_peak_dbfs,
-                clipped_samples: scan.clipped_samples,
-                clip_events: scan.clip_events,
-                duration_sec: scan.duration_sec,
-            },
-            waveform,
+            sample_rate,
+            channels: source_channels,
+            frames: hint,
+            duration_sec: hint as f64 / fs,
+            bit_depth,
+            codec,
+            scan: None,
+            waveform: Vec::new(),
             waveform_buckets: buckets,
-            output: loaded.output,
+            complete: false,
+            output,
         })
     })
     .await
@@ -351,10 +483,9 @@ async fn preload_track(
             let views: Vec<&[f64]> = d.channels.iter().map(|c| c.as_slice()).collect();
             (quick_scan_f64(&views, fs), waveform_peaks_f64(&views, buckets))
         };
-        let track = Arc::new(Track {
-            channels: d.channels,
-            sample_rate: d.sample_rate,
-        });
+        let source_channels = d.source_channels;
+        let sample_rate = d.sample_rate;
+        let track = Arc::new(Track::new(d.channels, d.sample_rate));
         let (tx, rx) = mpsc::channel();
         ctl.send(Ctl::PrepareNext {
             generation,
@@ -382,22 +513,16 @@ async fn preload_track(
             queued: true,
             track: Some(LoadReply {
                 track_id,
-                sample_rate: d.sample_rate,
-                channels: d.source_channels,
+                sample_rate,
+                channels: source_channels,
                 frames,
                 duration_sec: frames as f64 / fs,
                 bit_depth: d.bit_depth,
                 codec: d.codec,
-                scan: ScanOut {
-                    true_peak_dbtp: finite(scan.true_peak_dbtp),
-                    integrated_lufs: finite(scan.integrated_lufs),
-                    sample_peak_dbfs: scan.sample_peak_dbfs,
-                    clipped_samples: scan.clipped_samples,
-                    clip_events: scan.clip_events,
-                    duration_sec: scan.duration_sec,
-                },
+                scan: Some(scan_out(&scan)),
                 waveform,
                 waveform_buckets: buckets,
+                complete: true,
                 output,
             }),
         })
@@ -427,7 +552,7 @@ fn start_analysis_worker(app: AppHandle, queue: Arc<AnalysisQueue>) {
             if queue.latest_gen.load(Ordering::Acquire) != job.gen {
                 continue;
             }
-            let views: Vec<&[f64]> = job.track.channels.iter().map(|c| c.as_slice()).collect();
+            let views = job.track.channels();
             let r = analyze_with_peak_f64(&views, job.track.sample_rate as f64, Some(job.true_peak_dbtp));
             if queue.latest_gen.load(Ordering::Acquire) != job.gen {
                 continue;

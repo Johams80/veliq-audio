@@ -14,7 +14,9 @@
 //! every output sample equals the source sample in full 64-bit float (tested bit-exact).
 //! Nothing here allocates while rendering.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::crossfeed::{Crossfeed, CrossfeedLevel};
 use crate::delay::DelayLine;
@@ -28,29 +30,332 @@ use crate::units::db_to_gain;
 /// [peakL, peakR, meanSqL, meanSqR, absMeanL, absMeanR, limiterGain, frames].
 pub const METER_STRIDE: usize = 8;
 
-/// Decoded PCM in 64-bit float, one Vec per channel (mono is played on both sides).
+/// Decoded PCM in 64-bit float, one buffer per channel (mono is played on both sides).
+///
+/// A track is either complete (built from finished buffers) or *streaming*: the decoder
+/// appends through its [`TrackWriter`] while the engine already plays the frames published so
+/// far. Frames below [`Track::len`] are never written again, so readers may hold slices of
+/// them; the writer only touches reserved capacity beyond that mark (single writer).
 pub struct Track {
-    pub channels: Vec<Vec<f64>>,
+    bufs: Vec<PcmBuf>,
+    /// Frames published to readers (Release by the writer, Acquire by readers).
+    filled: AtomicUsize,
+    complete: AtomicBool,
+    /// Expected total frames while streaming (from the file header); equals `len()` once complete.
+    expected: AtomicUsize,
+    done: (Mutex<bool>, Condvar),
+    /// Set for an upsampled view of another track (see [`Track::upsampled`]); the buffers above are then empty.
+    up: Option<Box<UpView>>,
     pub sample_rate: u32,
 }
 
+/// Band-limited integer-factor upsampling of a decoded track, computed sample by sample on demand:
+/// output `n·l + p` is the dot product of phase `p`'s taps with inputs `n-k+1 ..= n+k` (zero outside),
+/// in the same order as the offline converter, so every value is bit-identical to `resample_f64`.
+/// Stateless, so seeking, loops, crossfades and gapless hand-offs are exact, and it can play a
+/// source that is still being decoded (it needs only `k` input samples of look-ahead).
+struct UpView {
+    src: Arc<Track>,
+    l: usize,
+    k: usize,
+    /// `l` phases × `2k` taps, flattened.
+    taps: Vec<f64>,
+}
+
+impl UpView {
+    fn len(&self) -> usize {
+        // Complete first: then the source length is final.
+        if self.src.is_complete() {
+            self.src.len() * self.l
+        } else {
+            self.src.len().saturating_sub(self.k) * self.l
+        }
+    }
+
+    #[inline]
+    fn sample(&self, c: usize, i: usize) -> f64 {
+        let x = self.src.channel(c);
+        let (n, p) = (i / self.l, i % self.l);
+        let k2 = 2 * self.k;
+        let h = &self.taps[p * k2..(p + 1) * k2];
+        let mut acc = 0.0f64;
+        if n + 1 >= self.k && n + self.k < x.len() {
+            let win = &x[n + 1 - self.k..n + 1 + self.k];
+            for (a, b) in win.iter().zip(h) {
+                acc += a * b;
+            }
+        } else {
+            // Track edges: samples outside the track are zero, exactly as the offline padding.
+            for (j, b) in h.iter().enumerate() {
+                let idx = (n + 1 + j) as isize - self.k as isize;
+                let a = if idx >= 0 && (idx as usize) < x.len() { x[idx as usize] } else { 0.0 };
+                acc += a * b;
+            }
+        }
+        acc
+    }
+}
+
+struct PcmBuf {
+    ptr: *mut f64,
+    cap: usize,
+}
+
+// SAFETY: the buffers are only written by the unique `TrackWriter`, beyond the published
+// length; everything below it is immutable and may be read from any thread.
+unsafe impl Send for Track {}
+unsafe impl Sync for Track {}
+
 impl Track {
-    pub fn from_f32(channels: Vec<Vec<f32>>, sample_rate: u32) -> Self {
+    /// A complete track from finished channel buffers (equal lengths expected; extra samples are ignored).
+    pub fn new(channels: Vec<Vec<f64>>, sample_rate: u32) -> Self {
+        let frames = channels.iter().map(Vec::len).min().unwrap_or(0);
+        let bufs = channels.into_iter().map(PcmBuf::from_vec).collect();
         Self {
-            channels: channels
-                .into_iter()
-                .map(|ch| ch.into_iter().map(f64::from).collect())
-                .collect(),
+            bufs,
+            filled: AtomicUsize::new(frames),
+            complete: AtomicBool::new(true),
+            expected: AtomicUsize::new(frames),
+            done: (Mutex::new(true), Condvar::new()),
+            up: None,
             sample_rate,
         }
     }
 
+    /// `source` upsampled by the integer factor `l` (2..=8), computed on demand while it plays.
+    /// Values are bit-identical to `resample::resample_f64(.., rate, rate·l)`. Works on a source that
+    /// is still decoding. A view has no sample buffers: `channel()` is empty; use [`Track::sample_at`].
+    pub fn upsampled(source: Arc<Track>, l: usize) -> Track {
+        let l = l.clamp(1, 8);
+        let (k, phases) = crate::resample::polyphase(l);
+        let sample_rate = source.sample_rate * l as u32;
+        Track {
+            bufs: Vec::new(),
+            filled: AtomicUsize::new(0),
+            complete: AtomicBool::new(true),
+            expected: AtomicUsize::new(0),
+            done: (Mutex::new(true), Condvar::new()),
+            up: Some(Box::new(UpView { src: source, l, k, taps: phases.concat() })),
+            sample_rate,
+        }
+    }
+
+    /// The decoded track an upsampled view reads from.
+    pub fn upsample_source(&self) -> Option<(&Arc<Track>, usize)> {
+        self.up.as_deref().map(|u| (&u.src, u.l))
+    }
+
+    /// One sample, bounds-checked (0.0 outside the published frames). Works for views too.
+    pub fn sample_at(&self, c: usize, i: usize) -> f64 {
+        if i >= self.len() {
+            return 0.0;
+        }
+        self.sample(c, i)
+    }
+
+    /// True peak (linear, 4× oversampled, BS.1770) of everything published, across CPU cores.
+    pub fn true_peak(&self) -> f64 {
+        let n = self.len();
+        (0..self.channel_count())
+            .map(|c| match &self.up {
+                Some(u) => crate::oversampler::measure_true_peak_with(n, 4, &|i| u.sample(c, i)),
+                None => crate::oversampler::measure_true_peak_f64(self.channel(c), 4),
+            })
+            .fold(0.0, f64::max)
+    }
+
+    pub fn from_f32(channels: Vec<Vec<f32>>, sample_rate: u32) -> Self {
+        Self::new(
+            channels
+                .into_iter()
+                .map(|ch| ch.into_iter().map(f64::from).collect())
+                .collect(),
+            sample_rate,
+        )
+    }
+
+    /// A streaming track: `capacity` frames are reserved per channel up front (no zero fill, so
+    /// the memory is only touched as it is decoded); `expected` is the header's frame count.
+    pub fn streaming(channels: usize, capacity: usize, expected: usize, sample_rate: u32) -> (Arc<Track>, TrackWriter) {
+        let bufs = (0..channels.max(1)).map(|_| PcmBuf::from_vec(Vec::with_capacity(capacity))).collect();
+        let track = Arc::new(Self {
+            bufs,
+            filled: AtomicUsize::new(0),
+            complete: AtomicBool::new(false),
+            expected: AtomicUsize::new(expected),
+            done: (Mutex::new(false), Condvar::new()),
+            up: None,
+            sample_rate,
+        });
+        let writer = TrackWriter { track: track.clone(), finished: false };
+        (track, writer)
+    }
+
+    /// Frames ready to play.
+    #[inline]
     pub fn len(&self) -> usize {
-        self.channels.first().map_or(0, |c| c.len())
+        match &self.up {
+            Some(u) => u.len(),
+            None => self.filled.load(Ordering::Acquire),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// True once every frame has been decoded.
+    #[inline]
+    pub fn is_complete(&self) -> bool {
+        match &self.up {
+            Some(u) => u.src.is_complete(),
+            None => self.complete.load(Ordering::Acquire),
+        }
+    }
+
+    /// Final length once complete, otherwise the length the file header announced.
+    pub fn expected_len(&self) -> usize {
+        if let Some(u) = &self.up {
+            return u.src.expected_len() * u.l;
+        }
+        if self.is_complete() {
+            self.len()
+        } else {
+            self.expected.load(Ordering::Relaxed).max(self.len())
+        }
+    }
+
+    pub fn channel_count(&self) -> usize {
+        match &self.up {
+            Some(u) => u.src.channel_count(),
+            None => self.bufs.len(),
+        }
+    }
+
+    /// The published frames of channel `c` (a missing channel reads as the first: mono plays on both sides).
+    pub fn channel(&self, c: usize) -> &[f64] {
+        let n = self.len();
+        let Some(b) = self.bufs.get(c).or_else(|| self.bufs.first()) else {
+            return &[];
+        };
+        // SAFETY: frames below the published length are initialised and never written again.
+        unsafe { std::slice::from_raw_parts(b.ptr, n) }
+    }
+
+    /// All channels' published frames.
+    pub fn channels(&self) -> Vec<&[f64]> {
+        (0..self.bufs.len()).map(|c| self.channel(c)).collect()
+    }
+
+    /// One sample, for the audio thread. The caller must pass `i` below a `len()` it has observed.
+    #[inline]
+    fn sample(&self, c: usize, i: usize) -> f64 {
+        if let Some(u) = &self.up {
+            return u.sample(c, i);
+        }
+        let b = if c < self.bufs.len() { &self.bufs[c] } else { &self.bufs[0] };
+        debug_assert!(i < self.filled.load(Ordering::Relaxed));
+        // SAFETY: see above; `i` is below the published length.
+        unsafe { *b.ptr.add(i) }
+    }
+
+    /// Block until decoding finished, or `timeout` passed. Returns whether it is complete.
+    pub fn wait_complete(&self, timeout: Duration) -> bool {
+        if let Some(u) = &self.up {
+            return u.src.wait_complete(timeout);
+        }
+        if self.is_complete() {
+            return true;
+        }
+        let (lock, cv) = &self.done;
+        let Ok(guard) = lock.lock() else {
+            return self.is_complete();
+        };
+        let _ = cv.wait_timeout_while(guard, timeout, |done| !*done);
+        self.is_complete()
+    }
+}
+
+impl PcmBuf {
+    fn from_vec(v: Vec<f64>) -> Self {
+        let mut v = std::mem::ManuallyDrop::new(v);
+        PcmBuf { ptr: v.as_mut_ptr(), cap: v.capacity() }
+    }
+}
+
+impl Drop for Track {
+    fn drop(&mut self) {
+        let n = *self.filled.get_mut();
+        for b in &self.bufs {
+            // SAFETY: each buffer came from a Vec<f64> with this capacity; `n` frames are initialised.
+            unsafe { drop(Vec::from_raw_parts(b.ptr, n.min(b.cap), b.cap)) };
+        }
+    }
+}
+
+/// The unique writer of a streaming [`Track`]. Dropping it marks the track complete.
+pub struct TrackWriter {
+    track: Arc<Track>,
+    finished: bool,
+}
+
+impl TrackWriter {
+    /// Append frames (one slice per decoded channel; a mono block fills every stored channel).
+    /// Returns how many frames fit: fewer than offered only when the reserved capacity ran out.
+    pub fn append(&mut self, block: &[&[f64]]) -> usize {
+        let t = &*self.track;
+        let Some(first) = block.first() else { return 0 };
+        let frames = block.iter().map(|c| c.len()).min().unwrap_or(0);
+        let at = t.filled.load(Ordering::Relaxed);
+        let room = t.bufs.iter().map(|b| b.cap).min().unwrap_or(0).saturating_sub(at);
+        let n = frames.min(room);
+        for (c, b) in t.bufs.iter().enumerate() {
+            let src = block.get(c).unwrap_or(first);
+            // SAFETY: [at, at + n) is reserved capacity no reader can see yet; only this writer exists.
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), b.ptr.add(at), n) };
+        }
+        t.filled.store(at + n, Ordering::Release);
+        n
+    }
+
+    /// Frames written so far.
+    pub fn len(&self) -> usize {
+        self.track.filled.load(Ordering::Relaxed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn track(&self) -> &Arc<Track> {
+        &self.track
+    }
+
+    /// Mark the track complete (also happens on drop, e.g. when decoding stops early).
+    pub fn finish(mut self) -> Arc<Track> {
+        self.close();
+        self.track.clone()
+    }
+
+    fn close(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let t = &*self.track;
+        t.expected.store(t.len(), Ordering::Relaxed);
+        t.complete.store(true, Ordering::Release);
+        let (lock, cv) = &t.done;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+        }
+        cv.notify_all();
+    }
+}
+
+impl Drop for TrackWriter {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -134,6 +439,8 @@ pub struct Engine {
     fade_index: usize,
     fade_samples: usize,
     length: usize,
+    /// The playing track has been fully decoded (streaming tracks grow while they play).
+    src_complete: bool,
     pos: usize,
     playing: bool,
     loop_a: usize,
@@ -205,6 +512,7 @@ impl Engine {
             fade_index: 0,
             fade_samples: 0,
             length: 0,
+            src_complete: true,
             pos: 0,
             playing: false,
             loop_a: 0,
@@ -348,6 +656,7 @@ impl Engine {
         self.fade_index = 0;
         self.fade_samples = n;
         self.length = self.source.as_ref().map_or(0, |t| t.len());
+        self.src_complete = self.source.as_ref().is_none_or(|t| t.is_complete());
         self.pos = 0;
         self.loop_on = false;
     }
@@ -372,6 +681,7 @@ impl Engine {
         self.clear_queued();
         self.end_crossfade();
         self.length = track.len();
+        self.src_complete = track.is_complete();
         if let Some(old) = self.source.replace(track) {
             // Freeing ~80 MB of samples must not happen on the audio thread: the host collects it.
             self.retire(old);
@@ -402,7 +712,7 @@ impl Engine {
         if self.length == 0 {
             return;
         }
-        if self.pos >= self.length {
+        if self.pos >= self.extent() {
             self.pos = if self.loop_on { self.loop_a } else { 0 };
         }
         self.playing = true;
@@ -427,7 +737,8 @@ impl Engine {
             *start = sample;
             return;
         }
-        let to = sample.min(self.length);
+        // A streaming track can be sought past what is decoded so far; it plays once the decoder gets there.
+        let to = sample.min(self.extent());
         if self.playing && self.declick > 0 {
             self.pending = Pending::Jump(to);
             self.declick_target = 0;
@@ -437,10 +748,19 @@ impl Engine {
     }
 
     pub fn set_loop(&mut self, a: usize, b: usize, enabled: bool) {
-        self.loop_a = a.min(b).min(self.length);
-        self.loop_b = a.max(b).min(self.length);
+        let extent = self.extent();
+        self.loop_a = a.min(b).min(extent);
+        self.loop_b = a.max(b).min(extent);
         self.loop_on =
             enabled && self.loop_b.saturating_sub(self.loop_a) > self.declick_samples * 4;
+    }
+
+    /// Playable length: the decoded length, or the announced length while a track is still streaming.
+    fn extent(&self) -> usize {
+        match self.source.as_deref() {
+            Some(t) if !self.src_complete || !t.is_complete() => t.expected_len().max(self.length),
+            _ => self.length,
+        }
     }
 
     pub fn set_ab(&mut self, mode: AbMode) {
@@ -573,6 +893,16 @@ impl Engine {
             // Hosts render in fixed blocks; this only triggers if a host asks for a bigger block than 16384.
             self.mono.resize(frames, 0.0);
         }
+        // Streaming tracks grow while they play: pick up newly decoded frames once per block.
+        if !self.src_complete {
+            if let Some(t) = self.source.as_deref() {
+                self.src_complete = t.is_complete(); // read before len(): complete => len is final
+                self.length = t.len();
+            }
+        }
+        if let Some(o) = self.fade_source.as_deref() {
+            self.fade_length = o.len();
+        }
         let mut src = self.source.clone();
         let (mut peak_l, mut peak_r, mut sq_l, mut sq_r, mut abs_l, mut abs_r) =
             (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -592,13 +922,12 @@ impl Engine {
                 let g = self.declick as f64 / self.declick_samples as f64;
                 if self.pos < self.length {
                     if let Some(t) = src.as_deref() {
-                        let c0 = &t.channels[0];
-                        let c1 = t.channels.get(1).unwrap_or(c0);
-                        l = c0[self.pos] * g;
-                        r = c1[self.pos] * g;
+                        l = t.sample(0, self.pos) * g;
+                        r = t.sample(1, self.pos) * g;
                     }
                     self.pos += 1;
                 }
+                // Past the decoded frames of a streaming track: hold position (silence) until they arrive.
                 if self.fade_samples > 0 {
                     // Equal-power track crossfade; the outgoing track keeps its own normalize gain.
                     let t = (self.fade_index as f64 + 0.5) / self.fade_samples as f64;
@@ -607,11 +936,9 @@ impl Engine {
                     r *= g_in;
                     if self.fade_pos < self.fade_length {
                         if let Some(o) = self.fade_source.as_deref() {
-                            let o0 = &o.channels[0];
-                            let o1 = o.channels.get(1).unwrap_or(o0);
                             let g_out = (t * std::f64::consts::FRAC_PI_2).cos() * g;
-                            outgoing_l = o0[self.fade_pos] * g_out;
-                            outgoing_r = o1[self.fade_pos] * g_out;
+                            outgoing_l = o.sample(0, self.fade_pos) * g_out;
+                            outgoing_r = o.sample(1, self.fade_pos) * g_out;
                         }
                         self.fade_pos += 1;
                     }
@@ -633,16 +960,18 @@ impl Engine {
                     self.declick_target = 0;
                 } else if !self.loop_on
                     && pending_none
+                    && self.src_complete
                     && self.queued.is_none()
                     && self.pos + self.declick_samples >= self.length
                 {
                     // Fade the final few ms instead of stepping from the last sample to 0.
                     self.pending = Pending::End;
                     self.declick_target = 0;
-                } else if self.pos >= self.length && !self.loop_on && pending_none {
+                } else if self.pos >= self.length && self.src_complete && !self.loop_on && pending_none {
                     if let Some(next) = self.queued.take() {
                         pending_swap_gains = self.queued_gains.take();
                         self.length = next.len();
+                        self.src_complete = next.is_complete();
                         if let Some(old) = self.source.replace(next) {
                             self.retire(old);
                         }
@@ -823,7 +1152,7 @@ impl Engine {
                 start,
             } => {
                 self.swap_source(track);
-                self.pos = start.min(self.length);
+                self.pos = start.min(self.extent());
                 if resume && self.length > 0 {
                     self.playing = true;
                     self.declick_target = self.declick_samples;

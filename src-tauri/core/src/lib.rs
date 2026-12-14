@@ -17,4 +17,4 @@ pub mod tone;
 pub mod units;
 pub mod windows;
 
-pub use engine::{AbMode, Engine, EngineConfig, Sink, Track, METER_STRIDE};
+pub use engine::{AbMode, Engine, EngineConfig, Sink, Track, TrackWriter, METER_STRIDE};

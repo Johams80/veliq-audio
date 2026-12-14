@@ -35,11 +35,43 @@ interface LoadReply {
   durationSec: number;
   bitDepth: number | null;
   codec: string;
-  scan: { truePeakDbtp: number | null; integratedLufs: number | null; samplePeakDbfs: number; clippedSamples: number; clipEvents: number; durationSec: number };
+  /** Null while the rest of the file is still decoding (it arrives with `veliq://decoded`). */
+  scan: ScanReply | null;
   waveform: number[][];
   waveformBuckets: number;
+  /** False when playback started before the whole file was decoded (frames/duration are the header's estimate). */
+  complete: boolean;
   output: NativeOutputInfo;
 }
+
+interface ScanReply {
+  truePeakDbtp: number | null;
+  integratedLufs: number | null;
+  samplePeakDbfs: number;
+  clippedSamples: number;
+  clipEvents: number;
+  durationSec: number;
+}
+
+/** The rest of a progressively decoded track: exact length, pre-scan, waveform. */
+interface DecodedEvent {
+  trackId: number;
+  frames: number;
+  durationSec: number;
+  scan: ScanReply;
+  waveform: number[][];
+  waveformBuckets: number;
+  error: string | null;
+}
+
+const toQuickScan = (s: ScanReply): QuickScan => ({
+  truePeakDbtp: s.truePeakDbtp ?? -Infinity,
+  integratedLufs: s.integratedLufs ?? -Infinity,
+  samplePeakDbfs: s.samplePeakDbfs,
+  clippedSamples: s.clippedSamples,
+  clipEvents: s.clipEvents,
+  durationSec: s.durationSec,
+});
 
 interface PreloadReply {
   queued: boolean;
@@ -147,6 +179,8 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
   private queued: PreparedTrack | null = null;
   private canceled: PreparedTrack | null = null;
   private preparing: { id: number; analysis: AnalysisEvent | null } | null = null;
+  /** `veliq://decoded` events that arrived before their load reply (short files decode that fast). */
+  private earlyDecoded = new Map<number, DecodedEvent>();
   private artworkUrl: string | null = null;
   private limiterOn: boolean = APP_CONFIG.audio.limiter.defaultEnabled;
   private latencySamples: number | null = null;
@@ -159,6 +193,7 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
   private async init(): Promise<void> {
     this.unlisten.push(await listen<TelemetryEvent>('veliq://telemetry', (t) => this.onTelemetry(t)));
     this.unlisten.push(await listen<AnalysisEvent>('veliq://analysis', (a) => this.onAnalysis(a)));
+    this.unlisten.push(await listen<DecodedEvent>('veliq://decoded', (d) => this.onDecoded(d)));
     this.unlisten.push(
       await listen<NativeOutputInfo>('veliq://route', (info) => {
         const prev = this.info;
@@ -265,6 +300,19 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     }
   }
 
+  private onDecoded(d: DecodedEvent): void {
+    if (d.error) diagnostics.log('track', `decode stopped early: ${d.error}`);
+    if (!this.current || this.current.id !== d.trackId) {
+      // The load reply is still on its way: apply it there.
+      this.earlyDecoded.set(d.trackId, d);
+      while (this.earlyDecoded.size > 4) this.earlyDecoded.delete(this.earlyDecoded.keys().next().value as number);
+      return;
+    }
+    this.current.peaks = { buckets: d.waveformBuckets, channels: d.waveform.map((w) => Float32Array.from(w)) };
+    diagnostics.log('track', `load #${d.trackId} fully decoded (${d.durationSec.toFixed(1)} s)`);
+    this.emit('scan', { trackId: d.trackId, scan: toQuickScan(d.scan), durationSec: d.durationSec, frames: d.frames });
+  }
+
   private onAnalysis(a: AnalysisEvent): void {
     const loudness = {
       integratedLufs: a.integratedLufs ?? -Infinity,
@@ -308,12 +356,13 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     const id = ++this.seq;
     const ext = file.name.includes('.') ? (file.name.split('.').pop() ?? '') : '';
-    diagnostics.log('track', `load #${id} (native decode)`);
+    diagnostics.log('track', `load #${id} (native decode${opts.fullDecode ? ', whole file first' : ''})`);
     const r = await invoke<LoadReply>('load_track', bytes, {
       headers: {
         'x-track-id': String(id),
         'x-load-generation': String(generation),
         'x-ext': ext,
+        'x-full-decode': opts.fullDecode ? '1' : '0',
         'x-buckets': String(WAVEFORM_BUCKETS),
         // The output overlaps the tracks only when it can stay at the same stream rate.
         'x-crossfade-ms': String(Math.max(0, Math.round((opts.crossfadeSec ?? 0) * 1000))),
@@ -321,20 +370,20 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     });
     if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     this.setInfo(r.output);
-    this.current = { id, sourceRate: r.sampleRate, peaks: { buckets: r.waveformBuckets, channels: r.waveform.map((w) => Float32Array.from(w)) } };
+    // A short file can finish decoding before this reply arrives.
+    const early = r.complete ? undefined : this.earlyDecoded.get(id);
+    this.earlyDecoded.clear();
+    const waveform = early ? early.waveform : r.waveform;
+    this.current = { id, sourceRate: r.sampleRate, peaks: { buckets: r.waveformBuckets, channels: waveform.map((w) => Float32Array.from(w)) } };
     this.pos = 0;
     this.latencySamples = null;
     if (this.artworkUrl) URL.revokeObjectURL(this.artworkUrl);
     const { picture, ...metadata } = meta;
     this.artworkUrl = picture ? URL.createObjectURL(new Blob([picture.data as BlobPart], { type: picture.mime })) : null;
-    const scan: QuickScan = {
-      truePeakDbtp: r.scan.truePeakDbtp ?? -Infinity,
-      integratedLufs: r.scan.integratedLufs ?? -Infinity,
-      samplePeakDbfs: r.scan.samplePeakDbfs,
-      clippedSamples: r.scan.clippedSamples,
-      clipEvents: r.scan.clipEvents,
-      durationSec: r.scan.durationSec,
-    };
+    const scanReply = early ? early.scan : r.scan;
+    const scan: QuickScan | null = scanReply ? toQuickScan(scanReply) : null;
+    const durationSec = early ? early.durationSec : r.durationSec;
+    const frames = early ? early.frames : r.frames;
     return {
       id,
       fileName: file.name,
@@ -344,8 +393,8 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
       decodedRate: r.sampleRate,
       contextRate: r.output.streamRate,
       resampledOnDecode: false,
-      durationSec: r.durationSec,
-      frames: r.frames,
+      durationSec,
+      frames,
       sourceChannels: r.channels,
       scan,
     };
@@ -391,14 +440,8 @@ export class TauriNativeAdapter implements AudioEngineAdapter {
     if (this.queued?.info.artworkUrl) URL.revokeObjectURL(this.queued.info.artworkUrl);
     const { picture, ...metadata } = meta;
     const artworkUrl = picture ? URL.createObjectURL(new Blob([picture.data as BlobPart], { type: picture.mime })) : null;
-    const scan: QuickScan = {
-      truePeakDbtp: r.scan.truePeakDbtp ?? -Infinity,
-      integratedLufs: r.scan.integratedLufs ?? -Infinity,
-      samplePeakDbfs: r.scan.samplePeakDbfs,
-      clippedSamples: r.scan.clippedSamples,
-      clipEvents: r.scan.clipEvents,
-      durationSec: r.scan.durationSec,
-    };
+    // Preloaded tracks are always decoded whole, so the scan is there.
+    const scan: QuickScan | null = r.scan ? toQuickScan(r.scan) : null;
     const peaks: WaveformPeaks = { buckets: r.waveformBuckets, channels: r.waveform.map((w) => Float32Array.from(w)) };
     const info: LoadedTrackInfo = {
       id,

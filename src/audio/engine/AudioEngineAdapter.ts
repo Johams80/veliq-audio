@@ -65,8 +65,11 @@ export interface EngineEvents {
   ended(): void;
   gaplessAdvanced(ev: GaplessAdvanceEvent): void;
   analysis(result: AnalysisResult): void;
-  /** Late quick scan (only when it missed the pre-playback timeout). */
-  scan(result: { trackId: number; scan: QuickScan }): void;
+  /**
+   * Late quick scan: when playback started before the whole file was decoded (or the scan missed
+   * the pre-playback timeout). `durationSec`/`frames` then give the exact length.
+   */
+  scan(result: { trackId: number; scan: QuickScan; durationSec?: number; frames?: number }): void;
   error(message: string): void;
   /** Processed-path latency changed; re-read signalPath(). */
   latency(): void;
@@ -78,6 +81,12 @@ export interface LoadOptions {
    * seconds. The engine falls back to a plain load when nothing is sounding or the transition can't overlap.
    */
   crossfadeSec?: number;
+  /**
+   * Decode the whole file before playback starts. Needed only when the normalize gain must be known
+   * from the first sample and no cached measurement exists; otherwise playback starts after the
+   * first fraction of a second is decoded and the scan follows as a `scan` event.
+   */
+  fullDecode?: boolean;
 }
 
 export interface AudioEngineAdapter {

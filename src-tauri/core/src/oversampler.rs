@@ -106,20 +106,102 @@ pub fn measure_true_peak(samples: &[f32], factor: usize) -> f64 {
     peak
 }
 
-/// Offline true peak of a 64-bit float buffer (linear).
-pub fn measure_true_peak_f64(samples: &[f64], factor: usize) -> f64 {
+/// True peak of `samples[start..end]` (linear), with the detector history warmed from the
+/// samples just before `start`, so the result equals the serial scan over that range exactly.
+/// `flush` appends the zero tail that drains the last interpolated points (only at the very end).
+fn true_peak_range(samples: &[f64], factor: usize, start: usize, end: usize, flush: bool) -> f64 {
     let mut det = TruePeakDetector::new(factor);
+    let taps = det.taps_per_phase;
+    for &v in &samples[start.saturating_sub(taps)..start] {
+        det.push(v); // warm-up: these outputs belong to the previous range
+    }
     let mut peak = 0.0f64;
-    let flush = det.taps_per_phase;
-    for i in 0..samples.len() + flush {
-        let p = det.push(if i < samples.len() {
-            samples[i]
-        } else {
-            0.0
-        });
+    for &v in &samples[start..end] {
+        let p = det.push(v);
         if p > peak {
             peak = p;
         }
     }
+    if flush {
+        for _ in 0..taps {
+            let p = det.push(0.0);
+            if p > peak {
+                peak = p;
+            }
+        }
+    }
     peak
+}
+
+/// Offline true peak of a 64-bit float buffer (linear).
+/// Long buffers are split across CPU cores; the answer is identical to a single-threaded scan.
+pub fn measure_true_peak_f64(samples: &[f64], factor: usize) -> f64 {
+    const MIN_SEGMENT: usize = 1 << 20;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    let segments = (samples.len() / MIN_SEGMENT).clamp(1, threads);
+    if segments == 1 {
+        return true_peak_range(samples, factor, 0, samples.len(), true);
+    }
+    let step = samples.len().div_ceil(segments);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..segments)
+            .map(|k| {
+                let start = k * step;
+                let end = ((k + 1) * step).min(samples.len());
+                s.spawn(move || true_peak_range(samples, factor, start, end, k + 1 == segments))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or(f64::INFINITY)).fold(0.0, f64::max)
+    })
+}
+
+/// Reference single-threaded scan (kept for tests).
+pub fn measure_true_peak_f64_serial(samples: &[f64], factor: usize) -> f64 {
+    true_peak_range(samples, factor, 0, samples.len(), true)
+}
+
+/// True peak of a signal given by `get(i)` for `i < len` (linear), split across CPU cores.
+/// Identical to `measure_true_peak_f64` over the same samples; nothing is materialised.
+pub fn measure_true_peak_with(len: usize, factor: usize, get: &(dyn Fn(usize) -> f64 + Sync)) -> f64 {
+    const MIN_SEGMENT: usize = 1 << 20;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
+    let segments = (len / MIN_SEGMENT).clamp(1, threads);
+    let step = len.div_ceil(segments).max(1);
+    let range = |start: usize, end: usize, flush: bool| -> f64 {
+        let mut det = TruePeakDetector::new(factor);
+        let taps = det.taps_per_phase;
+        for i in start.saturating_sub(taps)..start {
+            det.push(get(i));
+        }
+        let mut peak = 0.0f64;
+        for i in start..end {
+            let p = det.push(get(i));
+            if p > peak {
+                peak = p;
+            }
+        }
+        if flush {
+            for _ in 0..taps {
+                let p = det.push(0.0);
+                if p > peak {
+                    peak = p;
+                }
+            }
+        }
+        peak
+    };
+    if segments == 1 {
+        return range(0, len, true);
+    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..segments)
+            .map(|k| {
+                let start = (k * step).min(len);
+                let end = ((k + 1) * step).min(len);
+                let range = &range;
+                s.spawn(move || range(start, end, k + 1 == segments))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap_or(f64::INFINITY)).fold(0.0, f64::max)
+    })
 }

@@ -119,7 +119,7 @@ export interface EngineState {
   saveUserPreset(name: string): void;
   deleteUserPreset(id: string): void;
   loadUserPreset(id: string): void;
-  /** Load a headphone correction (e.g. from AutoEq) into the EQ. */
+  /** Load a device correction (e.g. from AutoEq or an imported measurement filter file) into the EQ. */
   applyCorrection(name: string, bands: EqBand[], preampDb: number): void;
   setPerDevice(on: boolean): void;
   forgetProfile(key: string): void;
@@ -159,9 +159,27 @@ export interface DeviceProfile {
   crossfeed: CrossfeedLevel;
 }
 
+/**
+ * Measured playback true peak of upsampled tracks, per song and factor ("<library key>@<factor>").
+ * With upsampling on, normalize must use the peak of the upsampled signal (it can sit slightly
+ * above the file's); remembering it lets later plays start immediately with the exact gain.
+ */
+const playbackPeaks: Record<string, number> = loadPersisted('playbackPeaks.v1', {} as Record<string, number>);
+const peakKey = (itemKey: string, factor: number) => `${itemKey}@${factor}`;
+let currentItemKey: string | null = null;
+function rememberPlaybackPeak(itemKey: string, factor: number, dbtp: number): void {
+  const k = peakKey(itemKey, factor);
+  if (playbackPeaks[k] === dbtp) return;
+  delete playbackPeaks[k]; // re-insert as newest
+  playbackPeaks[k] = dbtp;
+  const keys = Object.keys(playbackPeaks);
+  for (const old of keys.slice(0, Math.max(0, keys.length - 5000))) delete playbackPeaks[old];
+  savePersisted('playbackPeaks.v1', playbackPeaks);
+}
+
 const listening = loadPersisted('listening.v1', {
   crossfeed: 0 as CrossfeedLevel,
-  loudness: { enabled: false, refPhon: 80 },
+  loudness: { enabled: true, refPhon: 80 },
   userPresets: [] as UserPreset[],
   perDevice: true,
   profiles: {} as Record<string, DeviceProfile>,
@@ -217,6 +235,13 @@ const EMPTY_STAGING: EngineState['staging'] = {
   headroomLimited: false,
   limitingDb: 0,
 };
+
+/** Normalize is on but the measurement its mode needs has not arrived yet (it applies 0 dB meanwhile). */
+function normalizeIsWaiting(st: Pick<EngineState, 'normalize' | 'staging' | 'limiterEnabled'>): boolean {
+  if (!st.normalize.enabled) return false;
+  if (st.normalize.mode === 'target') return st.staging.sourceLufs === null || (!st.limiterEnabled && st.staging.truePeakDbtp === null);
+  return st.staging.truePeakDbtp === null;
+}
 
 function computeTrackStaging(
   st: Pick<EngineState, 'normalize' | 'staging' | 'tone' | 'eq' | 'ceilingDbtp' | 'limiterEnabled'>,
@@ -434,7 +459,8 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       selected: null,
     },
     crossfeed: listening.crossfeed,
-    loudness: { enabled: listening.loudness.enabled, refPhon: listening.loudness.refPhon, bassDb: 0, trebleDb: 0 },
+    // Always start with the richer default, even if an older saved preference was off.
+    loudness: { enabled: true, refPhon: listening.loudness.refPhon, bassDb: 0, trebleDb: 0 },
     userPresets: listening.userPresets,
     perDevice: listening.perDevice,
     deviceKey: null,
@@ -453,10 +479,23 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       // During a crossfade the current track keeps playing while the next one loads.
       if (crossfadeSec > 0) set({ error: null });
       else set({ status: 'loading', error: null, analysis: null, loop: { a: null, b: null, enabled: false } });
+      // Playback starts after the first fraction of a second is decoded; the scan follows.
+      // Normalize needs the song's peak (and loudness) before the first sample: use the measurements
+      // kept from an earlier play, or decode the whole file first when there are none yet.
+      const lib = useLibraryStore.getState();
+      const cachedPeak = lib.truePeaks[item.key];
+      const cachedLufs = lib.loudness[item.key];
+      const hasCache = Number.isFinite(cachedPeak) && Number.isFinite(cachedLufs);
+      // With upsampling on, normalize uses the upsampled signal's own peak: also needs to be known.
+      const nat = get().native;
+      const upsampling = Boolean(nat?.upsample);
+      const hasPlaybackPeak = !upsampling || (nat ? Number.isFinite(playbackPeaks[peakKey(item.key, nat.upsampleFactor)]) : false);
+      const fullDecode = get().normalize.enabled && !(hasCache && hasPlaybackPeak);
       try {
         const started = Date.now();
-        const track = await engine.load(item.file, crossfadeSec > 0 ? { crossfadeSec } : undefined);
+        const track = await engine.load(item.file, crossfadeSec > 0 || fullDecode ? { ...(crossfadeSec > 0 ? { crossfadeSec } : {}), fullDecode } : undefined);
         if (seq !== loadSeq) return;
+        currentItemKey = item.key;
         noteLoadTime(Date.now() - started);
         useLibraryStore.getState().setCurrent(item.id);
         const { tone } = get();
@@ -465,6 +504,7 @@ export const useEngineStore = create<EngineState>()((set, get) => {
         engine.setCrossfeed(get().crossfeed);
         engine.setLimiter(get().limiterEnabled, get().ceilingDbtp);
         const scan = track.scan;
+        const cached = !scan && hasCache;
         set({
           track,
           status: crossfadeSec > 0 ? 'playing' : 'ready',
@@ -472,8 +512,8 @@ export const useEngineStore = create<EngineState>()((set, get) => {
           signalPath: engine.signalPath(),
           staging: {
             ...get().staging,
-            truePeakDbtp: scan?.truePeakDbtp ?? null,
-            sourceLufs: scan ? scan.integratedLufs : null,
+            truePeakDbtp: scan ? scan.truePeakDbtp : cached ? (cachedPeak ?? null) : null,
+            sourceLufs: scan ? scan.integratedLufs : cached ? (cachedLufs ?? null) : null,
             samplePeakDbfs: scan ? scan.samplePeakDbfs : null,
             clippedSamples: scan?.clippedSamples ?? 0,
             clipEvents: scan?.clipEvents ?? 0,
@@ -683,6 +723,9 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       const cur = get().loudness;
       set({ loudness: { ...cur, ...l, refPhon: clamp(l.refPhon ?? cur.refPhon, 60, 90) } });
       applyEq();
+      // This is a user-facing preference; commit it immediately so a fast app close
+      // cannot discard the toggle while the general listening save is debounced.
+      writeListeningNow();
     },
     saveUserPreset: (name) => {
       const eq = get().eq;
@@ -715,7 +758,7 @@ export const useEngineStore = create<EngineState>()((set, get) => {
         eq: { ...get().eq, enabled: true, bands: bands.slice(0, EQ_MAX_BANDS).map((b) => clampBand({ ...b, id: nextBandId++ })), preampDb: clamp(preampDb, -24, 6), autoPreamp: false, preset: `autoeq:${name}`, presetName: name, selected: null },
       });
       applyEq();
-      log(`Headphone correction “${name}” loaded into the EQ.`);
+      log(`Device correction “${name}” loaded into the EQ.`);
     },
     setPerDevice: (on) => {
       set({ perDevice: on });
@@ -751,7 +794,9 @@ export const useEngineStore = create<EngineState>()((set, get) => {
         st,
         staging.sourceLufs,
         native && native.trackId === track?.id && (native.converted || native.upsampled)
-          ? native.playbackPeakDbtp : track?.playbackPeakDbtp ?? staging.truePeakDbtp,
+          ? native.playbackPeakDbtp ??
+              (native.upsampled && currentItemKey ? playbackPeaks[peakKey(currentItemKey, native.upsampleFactor)] ?? null : null)
+          : track?.playbackPeakDbtp ?? staging.truePeakDbtp,
       );
       const engine = getEngine();
       engine.setNormalizeGainDb(r.gainDb);
@@ -938,6 +983,10 @@ export function wireEngineEvents(): void {
         preloadInFlight = null;
       }
     }
+    // Remember an upsampled track's measured playback peak for its next play.
+    if (info?.upsampled && info.playbackPeakDbtp !== null && st.track && info.trackId === st.track.id && currentItemKey) {
+      rememberPlaybackPeak(currentItemKey, info.upsampleFactor, info.playbackPeakDbtp);
+    }
     if (st.track && st.status !== 'loading' && (prev?.streamRate !== info?.streamRate || prev?.playbackPeakDbtp !== info?.playbackPeakDbtp)) {
       st.applyNormalize();
     }
@@ -1015,6 +1064,7 @@ export function wireEngineEvents(): void {
     analysis: (analysis) => {
       const st = useEngineStore.getState();
       if (st.track?.id !== analysis.trackId) return;
+      const waiting = normalizeIsWaiting(st);
       useEngineStore.setState({ analysis });
       const lib = useLibraryStore.getState();
       const cur = lib.currentId ? getLibraryIndex(lib.items).byId.get(lib.currentId) : undefined;
@@ -1030,12 +1080,17 @@ export function wireEngineEvents(): void {
             truePeakDbtp: analysis.loudness.truePeakDbtp,
           },
         });
-        if (st.status !== 'playing') useEngineStore.getState().applyNormalize();
+        if (st.status !== 'playing' || waiting) useEngineStore.getState().applyNormalize();
       }
     },
-    scan: ({ trackId, scan }) => {
+    scan: ({ trackId, scan, durationSec, frames }) => {
       const st = useEngineStore.getState();
       if (st.track?.id !== trackId) return;
+      const waiting = normalizeIsWaiting(st);
+      // Progressive decode finished: the header's length estimate becomes the exact one.
+      if (st.track && durationSec !== undefined && frames !== undefined) {
+        useEngineStore.setState({ track: { ...st.track, durationSec, frames, scan } });
+      }
       useEngineStore.setState({
         staging: {
           ...st.staging,
@@ -1046,7 +1101,9 @@ export function wireEngineEvents(): void {
           clipEvents: scan.clipEvents,
         },
       });
-      if (st.status !== 'playing') useEngineStore.getState().applyNormalize();
+      // Gain stays stable during playback, except when normalize was only waiting for this
+      // measurement (turned on, or switched to Target, mid-song): then it is applied now.
+      if (st.status !== 'playing' || waiting) useEngineStore.getState().applyNormalize();
     },
     error: (message) => useEngineStore.setState({ error: message }),
     latency: () => useEngineStore.setState({ signalPath: getEngine().signalPath() }),
