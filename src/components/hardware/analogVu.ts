@@ -153,7 +153,7 @@ function drawScale(ctx: CanvasRenderingContext2D, face: MeterFace, channel: numb
   ctx.arc(cx, cy, r * 1.02, angle(0), angle(max));
   ctx.stroke();
 
-  ctx.font = `600 ${Math.max(9, r * 0.11)}px ui-sans-serif, system-ui, sans-serif`;
+  ctx.font = `600 ${Math.max(11, r * 0.11)}px ui-sans-serif, system-ui, sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   for (const t of scaleTicks) {
@@ -176,7 +176,7 @@ function drawScale(ctx: CanvasRenderingContext2D, face: MeterFace, channel: numb
   ctx.fillStyle = '#211912';
   ctx.font = `700 ${Math.max(14, r * 0.2)}px ui-sans-serif, system-ui, sans-serif`;
   ctx.fillText('VU', cx, cy - r * 0.42);
-  ctx.font = `600 ${Math.max(9, r * 0.085)}px ui-sans-serif, system-ui, sans-serif`;
+  ctx.font = `600 ${Math.max(11, r * 0.085)}px ui-sans-serif, system-ui, sans-serif`;
   ctx.textAlign = 'left';
   ctx.fillText(channel === 0 ? 'OUT · L' : 'OUT · R', x + 12, y + 14);
 }
@@ -190,7 +190,7 @@ function drawMovement(ctx: CanvasRenderingContext2D, face: MeterFace, vu: number
   const tipY = cy + Math.sin(a) * radius * 1.02;
 
   ctx.save();
-  ctx.font = `700 ${Math.max(9, radius * 0.085)}px ui-sans-serif, system-ui, sans-serif`;
+  ctx.font = `700 ${Math.max(11, radius * 0.085)}px ui-sans-serif, system-ui, sans-serif`;
   ctx.textAlign = 'right';
   ctx.textBaseline = 'middle';
   ctx.fillStyle = clipped ? '#a7140b' : '#544332';

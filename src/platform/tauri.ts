@@ -26,6 +26,7 @@ export interface NativeOutputInfo {
   exclusiveRequested: boolean;
   exclusiveHeld: boolean;
   streamRate: number;
+  streamChannels: number;
   streamBits: number;
   streamFloat: boolean;
   deviceRate: number;

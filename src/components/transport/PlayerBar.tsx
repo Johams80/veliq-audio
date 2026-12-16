@@ -1,6 +1,8 @@
 import { useEngineStore } from '../../state/engine.store';
 import { getLibraryIndex, useLibraryStore } from '../../state/library.store';
 import { useUiStore } from '../../state/ui.store';
+import { processingReasons, useBitPerfectMode } from '../../state/bitPerfect';
+import { useFidelityStore } from '../../state/fidelity.store';
 import { Artwork, FavoriteButton, PlaybackButtons, VolumeControl } from './PlaybackControls';
 import { SeekBar } from './SeekBar';
 
@@ -40,6 +42,26 @@ export function PlayerBar() {
       ? `Browser resampled ${signalPath?.sourceRate} Hz → ${rate} Hz. Output goes through the OS mixer (no exclusive mode in browsers).`
       : 'Output goes through the operating system mixer. Exclusive / bit-perfect output needs the native app.';
 
+  // Measured, not inferred: the native engine verifies every frame (see audio/engine/fidelity.ts).
+  const fidelity = useFidelityStore((s) => s.fidelity);
+  const dithered = useFidelityStore((s) => s.dithered);
+  const reasons = useEngineStore((s) => (fidelity === 'processed' ? processingReasons(s, dithered).join('; ') : ''));
+  const bitPerfect = useBitPerfectMode();
+  const showFidelity = !!native && !!track && fidelity !== 'idle';
+  const fidelityTitle =
+    fidelity === 'bit-perfect'
+      ? `Bit-perfect, verified: every sample reaches “${native?.deviceName ?? 'the device'}” exactly as decoded from the file.${
+          bitPerfect.canRestore ? ' Click to restore your previous sound settings.' : ''
+        }`
+      : `Processed: ${reasons || 'the signal is being changed (a transition or the limiter)'}.${
+          bitPerfect.canRestore
+            ? ' Click to leave Bit-perfect mode and restore your previous sound settings.'
+            : bitPerfect.on
+              ? ''
+              : ' Click for Bit-perfect mode (normalize, loudness, tone, EQ, crossfeed, convolution and upsampling off; click again to restore them).'
+        }`;
+  const fidelityClickable = bitPerfect.canRestore || !bitPerfect.on;
+
   return (
     <section className="player-bar" aria-label="Player">
       <div className="player-bar__now">
@@ -72,9 +94,23 @@ export function PlayerBar() {
         >
           <span className="led" /> {badge}
         </span>
+        {showFidelity && (
+          <button
+            type="button"
+            className={`fidelity-chip${fidelity === 'bit-perfect' ? ' is-perfect' : ''}`}
+            title={fidelityTitle}
+            aria-label={fidelityTitle}
+            disabled={!fidelityClickable}
+            onClick={() => void bitPerfect.toggle()}
+          >
+            <span className="led" aria-hidden="true" />
+            {fidelity === 'bit-perfect' ? 'Bit-perfect' : 'Processed'}
+          </button>
+        )}
         <button
           type="button"
           className={`ab-chip${ab === 'raw' ? ' is-raw' : ''}`}
+          disabled={bitPerfect.canRestore}
           onClick={() => setAb(ab === 'processed' ? 'raw' : 'processed')}
           aria-label={`Monitoring ${ab === 'processed' ? 'processed' : 'raw original'}; switch`}
           title="A/B: Processed ↔ Raw Original (latency-aligned)"

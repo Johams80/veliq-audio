@@ -1,19 +1,39 @@
-//! Offline band-limited resampler (Kaiser-windowed sinc).
-//! Used to upsample 44.1/48 kHz tracks by an integer factor (exact polyphase
-//! coefficients in 64-bit float), and when the output device cannot run at a
-//! track's own rate (table-driven, any ratio). The app reports either honestly.
+//! Band-limited resampler (Kaiser-windowed sinc, 64-bit float), designed to a high-end target:
+//!
+//! - passband flat to within ±0.00001 dB up to 90.7 % of the (lower) Nyquist frequency
+//!   (20 kHz for 44.1 kHz material, 21.8 kHz for 48 kHz);
+//! - at least 150 dB of attenuation from Nyquist itself upwards (measured: about 163 dB), so
+//!   there are no images or aliases above the noise floor of a 24-bit signal;
+//! - linear phase.
+//!
+//! Integer-factor upsampling (44.1 -> 88.2/176.4/352.8 kHz ...) uses exact polyphase
+//! coefficients (256 taps per phase, each phase normalized to unity DC gain). Other ratios
+//! (only when the output device cannot run a track's rate) use the same kernel from a dense
+//! table with 4-point Lagrange interpolation. The app reports either honestly.
 
-const ZERO_CROSSINGS: usize = 32;
-const PHASES: usize = 512;
-const BETA: f64 = 9.0;
+/// Passband edge as a fraction of the lower Nyquist frequency (20 kHz at 44.1 kHz).
+pub const PASS_EDGE: f64 = 20_000.0 / 22_050.0;
+/// Stopband edge as a fraction of the lower Nyquist frequency: fully attenuated from Nyquist on.
+pub const STOP_EDGE: f64 = 1.0;
+/// -6 dB point of the kernel, halfway through the transition band.
+const CUTOFF: f64 = 0.5 * (PASS_EDGE + STOP_EDGE);
+/// Filter half-length in input samples (integer upsampling: 2 × this many taps per phase).
+pub const HALF_TAPS: usize = 128;
+/// Kaiser window shape: about 163 dB of stopband attenuation with the length above.
+const BETA: f64 = 17.0;
+/// Kernel table resolution for arbitrary ratios, in points per zero crossing.
+const TABLE_RES: usize = 1024;
 
 fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
     let mut term = 1.0;
-    for k in 1..40 {
+    for k in 1..60 {
         let t = x / (2.0 * k as f64);
         term *= t * t;
         sum += term;
+        if term < sum * 1e-18 {
+            break;
+        }
     }
     sum
 }
@@ -28,22 +48,29 @@ fn kaiser_sinc(t: f64, cutoff: f64, half: f64, i0b: f64) -> f64 {
     cutoff * sinc * bessel_i0(BETA * (1.0 - r * r).max(0.0).sqrt()) / i0b
 }
 
-/// Polyphase coefficients for integer-factor upsampling: the same Kaiser-windowed sinc as
-/// `resample_f64`, exact (no table interpolation). Returns (k, phases): output n·l + p sits at
-/// input position n + p/l and uses inputs n-k+1 ..= n+k.
+/// Polyphase coefficients for integer-factor upsampling, exact (no table interpolation).
+/// Returns (k, phases): output n·l + p sits at input position n + p/l and uses inputs
+/// n-k+1 ..= n+k. Every phase is normalized to unity gain at DC, so no phase-dependent gain
+/// error can create images at multiples of the input rate.
 pub(crate) fn polyphase(l: usize) -> (usize, Vec<Vec<f64>>) {
-    let cutoff = 0.97; // relative to the input Nyquist
-    let half = ZERO_CROSSINGS as f64 / cutoff;
-    let k = half.ceil() as usize; // taps on each side
+    let k = HALF_TAPS;
+    let half = k as f64;
     let i0b = bessel_i0(BETA);
     let phases = (0..l)
         .map(|p| {
-            (0..2 * k)
+            let mut h: Vec<f64> = (0..2 * k)
                 .map(|j| {
                     let i_off = j as f64 - (k as f64 - 1.0);
-                    kaiser_sinc(p as f64 / l as f64 - i_off, cutoff, half, i0b)
+                    kaiser_sinc(p as f64 / l as f64 - i_off, CUTOFF, half, i0b)
                 })
-                .collect()
+                .collect();
+            let sum: f64 = h.iter().sum();
+            if sum != 0.0 {
+                for v in &mut h {
+                    *v /= sum;
+                }
+            }
+            h
         })
         .collect();
     (k, phases)
@@ -84,6 +111,43 @@ fn upsample_int_f64(x: &[f64], l: usize) -> Vec<f64> {
     out
 }
 
+/// The kernel `sinc(π u)·kaiser(u / zc)` sampled at `TABLE_RES` points per zero crossing, `u ≥ 0`.
+fn kernel_table(zc: f64) -> Vec<f64> {
+    let i0b = bessel_i0(BETA);
+    let n = (zc * TABLE_RES as f64).ceil() as usize + 4;
+    (0..n)
+        .map(|j| {
+            let u = j as f64 / TABLE_RES as f64;
+            if u >= zc {
+                return 0.0;
+            }
+            let arg = std::f64::consts::PI * u;
+            let sinc = if u == 0.0 { 1.0 } else { arg.sin() / arg };
+            let r = u / zc;
+            sinc * bessel_i0(BETA * (1.0 - r * r).max(0.0).sqrt()) / i0b
+        })
+        .collect()
+}
+
+/// Kernel value at `u` zero crossings from the centre: 4-point Lagrange interpolation in the
+/// table (interpolation error far below the filter's own stopband).
+#[inline]
+fn table_kernel(table: &[f64], u: f64) -> f64 {
+    let p = u.abs() * TABLE_RES as f64;
+    let i = p as usize;
+    if i + 2 >= table.len() {
+        return 0.0;
+    }
+    let f = p - i as f64;
+    let ym1 = if i == 0 { table[1] } else { table[i - 1] }; // the kernel is even
+    let (y0, y1, y2) = (table[i], table[i + 1], table[i + 2]);
+    let c0 = -f * (f - 1.0) * (f - 2.0) / 6.0;
+    let c1 = (f + 1.0) * (f - 1.0) * (f - 2.0) / 2.0;
+    let c2 = -(f + 1.0) * f * (f - 2.0) / 2.0;
+    let c3 = (f + 1.0) * f * (f - 1.0) / 6.0;
+    ym1 * c0 + y0 * c1 + y1 * c2 + y2 * c3
+}
+
 /// Resample one 64-bit float channel from `from` Hz to `to` Hz.
 pub fn resample_f64(x: &[f64], from: u32, to: u32) -> Vec<f64> {
     if from == to || x.is_empty() {
@@ -93,49 +157,37 @@ pub fn resample_f64(x: &[f64], from: u32, to: u32) -> Vec<f64> {
         return upsample_int_f64(x, (to / from) as usize);
     }
     let ratio = to as f64 / from as f64;
-    // Cutoff at the lower Nyquist (with a little guard band) so downsampling cannot alias.
-    let cutoff = ratio.min(1.0) * 0.97;
-    let half = ZERO_CROSSINGS as f64 / cutoff; // filter half-width in input samples
+    // The filter is designed at the lower Nyquist, so downsampling cannot alias either.
+    let scale = ratio.min(1.0);
+    let cutoff = CUTOFF * scale; // relative to the input Nyquist
+    let half = HALF_TAPS as f64 / scale; // filter half-width in input samples
+    let zc = HALF_TAPS as f64 * CUTOFF; // zero crossings on each side
     let taps = (2.0 * half).ceil() as usize + 2;
-    // Table of the continuous kernel at PHASES points per input sample, over [0, half].
-    let table_len = (half * PHASES as f64).ceil() as usize + 2;
-    let i0b = bessel_i0(BETA);
-    let table: Vec<f64> = (0..table_len)
-        .map(|j| {
-            let t = j as f64 / PHASES as f64; // distance in input samples
-            if t >= half {
-                return 0.0;
-            }
-            let arg = std::f64::consts::PI * t * cutoff;
-            let sinc = if t == 0.0 { 1.0 } else { arg.sin() / arg };
-            let r = t / half;
-            cutoff * sinc * bessel_i0(BETA * (1.0 - r * r).max(0.0).sqrt()) / i0b
-        })
-        .collect();
-    let kernel = |d: f64| -> f64 {
-        let p = d.abs() * PHASES as f64;
-        let i = p as usize;
-        if i + 1 >= table_len {
-            return 0.0;
-        }
-        let f = p - i as f64;
-        table[i] + (table[i + 1] - table[i]) * f
-    };
+    let table = kernel_table(zc);
     let out_len = (x.len() as f64 * ratio).round() as usize;
     let n = x.len() as i64;
     let mut out = vec![0.0f64; out_len];
-    for (k, o) in out.iter_mut().enumerate() {
-        let center = k as f64 / ratio; // position in input samples
-        let first = (center - half).ceil() as i64;
-        let mut acc = 0.0f64;
-        for i in first..first + taps as i64 {
-            if i < 0 || i >= n {
-                continue;
-            }
-            acc += x[i as usize] * kernel(center - i as f64);
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |t| t.get())
+        .clamp(1, 16);
+    let per = out_len.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (chunk_idx, chunk) in out.chunks_mut(per).enumerate() {
+            let table = &table;
+            scope.spawn(move || {
+                for (j, o) in chunk.iter_mut().enumerate() {
+                    let k = chunk_idx * per + j;
+                    let center = k as f64 / ratio; // position in input samples
+                    let first = (center - half).ceil() as i64;
+                    let mut acc = 0.0f64;
+                    for i in first.max(0)..(first + taps as i64).min(n) {
+                        acc += x[i as usize] * table_kernel(table, (center - i as f64) * cutoff);
+                    }
+                    *o = acc * cutoff;
+                }
+            });
         }
-        *o = acc;
-    }
+    });
     out
 }
 

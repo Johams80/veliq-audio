@@ -1,13 +1,13 @@
 /**
  * Dependency-free container/metadata parser for WAV, AIFF, FLAC, MP3 (ID3v2 + MPEG
- * frame header), Ogg (Vorbis / Opus / FLAC-in-Ogg) and MP4/M4A (AAC, ALAC).
+ * frame header), Ogg (Vorbis / Opus / FLAC-in-Ogg), MP4/M4A (AAC, ALAC) and DSD (DSF, DSDIFF).
  *
  * We parse containers ourselves because `decodeAudioData` always returns
  * float32 at the AudioContext rate — it hides the source bit depth and the
  * native sample rate, which an audiophile player must report truthfully.
  */
 export interface TrackMetadata {
-  container: 'wav' | 'aiff' | 'flac' | 'mp3' | 'ogg' | 'mp4' | 'unknown';
+  container: 'wav' | 'aiff' | 'flac' | 'mp3' | 'ogg' | 'mp4' | 'dsf' | 'dff' | 'unknown';
   codec: string;
   title?: string;
   artist?: string;
@@ -82,6 +82,8 @@ export function parseMetadata(buf: ArrayBuffer, fileName = '', fileSize = buf.by
   const form = ascii(dv, 8, 4);
   if (magic4 === 'FORM' && (form === 'AIFF' || form === 'AIFC')) return parseAiff(dv, form === 'AIFC');
   if (magic4 === 'fLaC') return parseFlac(dv, 4);
+  if (magic4 === 'DSD ') return parseDsf(dv);
+  if (magic4 === 'FRM8' && ascii(dv, 12, 4) === 'DSD ') return parseDff(dv);
   if (magic4 === 'OggS') return parseOgg(dv);
   if (ascii(dv, 4, 4) === 'ftyp') return parseMp4(dv);
   if (ascii(dv, 0, 3) === 'ID3' || (dv.getUint8(0) === 0xff && (dv.getUint8(1) & 0xe0) === 0xe0)) return parseMp3(dv, fileSize);
@@ -290,31 +292,121 @@ function parseApic(dv: DataView, off: number, len: number): EmbeddedPicture | nu
   return { mime: mime.includes('/') ? mime : sniffImageMime(data), type, data };
 }
 
+/** ID3v2.3/2.4 tag at `at`: title, artist, album, cover. Returns the offset just past the tag. */
+export function parseId3(dv: DataView, at: number, meta: TrackMetadata): number {
+  if (at + 10 > dv.byteLength || ascii(dv, at, 3) !== 'ID3') return at;
+  const ver = dv.getUint8(at + 3);
+  const size = ((dv.getUint8(at + 6) & 0x7f) << 21) | ((dv.getUint8(at + 7) & 0x7f) << 14) | ((dv.getUint8(at + 8) & 0x7f) << 7) | (dv.getUint8(at + 9) & 0x7f);
+  let p = at + 10;
+  const end = Math.min(dv.byteLength, at + 10 + size);
+  while (p + 10 <= end && ver >= 3) {
+    const id = ascii(dv, p, 4);
+    if (!/^[A-Z0-9]{4}$/.test(id)) break;
+    const fsize =
+      ver === 4
+        ? ((dv.getUint8(p + 4) & 0x7f) << 21) | ((dv.getUint8(p + 5) & 0x7f) << 14) | ((dv.getUint8(p + 6) & 0x7f) << 7) | (dv.getUint8(p + 7) & 0x7f)
+        : dv.getUint32(p + 4);
+    const body = p + 10;
+    if (body + fsize > dv.byteLength) break;
+    if (id === 'TIT2') meta.title = id3Text(dv, body, fsize);
+    else if (id === 'TPE1') meta.artist = id3Text(dv, body, fsize);
+    else if (id === 'TALB') meta.album = id3Text(dv, body, fsize);
+    else if (id === 'APIC') offerPicture(meta, parseApic(dv, body, fsize));
+    p = body + fsize;
+  }
+  return at + 10 + size;
+}
+
+// ---------------------------------------------------------------- DSD (DSF, DSDIFF)
+
+const u64le = (dv: DataView, at: number) => dv.getUint32(at, true) + dv.getUint32(at + 4, true) * 2 ** 32;
+const u64be = (dv: DataView, at: number) => dv.getUint32(at) * 2 ** 32 + dv.getUint32(at + 4);
+
+/** "DSD64", "DSD128" … from the 1-bit rate. */
+export function dsdName(rate: number): string {
+  const base = rate % 44100 === 0 ? 44100 : 48000;
+  return `DSD${Math.round(rate / base)}`;
+}
+
+/** Where a DSF file keeps its ID3 tag (an offset from the start; 0 = none). */
+export function dsfMetadataOffset(dv: DataView): number {
+  return dv.byteLength >= 28 && ascii(dv, 0, 4) === 'DSD ' ? u64le(dv, 20) : 0;
+}
+
+function parseDsf(dv: DataView): TrackMetadata {
+  const meta: TrackMetadata = { container: 'dsf', codec: 'DSD', lossless: true, bitDepth: 1 };
+  const fmt = u64le(dv, 4);
+  if (fmt + 52 > dv.byteLength || ascii(dv, fmt, 4) !== 'fmt ') return meta;
+  meta.channels = dv.getUint32(fmt + 24, true);
+  meta.sampleRate = dv.getUint32(fmt + 28, true);
+  const samples = u64le(dv, fmt + 36);
+  if (meta.sampleRate > 0) {
+    meta.codec = dsdName(meta.sampleRate);
+    meta.durationSec = samples / meta.sampleRate;
+    meta.bitrate = meta.sampleRate * (meta.channels ?? 2);
+  }
+  const tag = dsfMetadataOffset(dv);
+  if (tag > 0) parseId3(dv, tag, meta);
+  return meta;
+}
+
+/** DSDIFF chunks from `at` to `end`: properties, sound data length, DIIN titles and ID3. */
+export function parseDffChunks(dv: DataView, at: number, end: number, meta: TrackMetadata): void {
+  const text = (p: number) => {
+    const n = dv.getUint32(p);
+    return new TextDecoder().decode(new Uint8Array(dv.buffer, dv.byteOffset + p + 4, Math.min(n, dv.byteLength - p - 4))).trim();
+  };
+  while (at + 12 <= end) {
+    const id = ascii(dv, at, 4);
+    const size = u64be(dv, at + 4);
+    const body = at + 12;
+    if (id === 'PROP' && ascii(dv, body, 4) === 'SND ') {
+      parseDffChunks(dv, body + 4, Math.min(body + size, dv.byteLength), meta);
+    } else if (id === 'FS  ' && body + 4 <= dv.byteLength) {
+      meta.sampleRate = dv.getUint32(body);
+      meta.codec = dsdName(meta.sampleRate);
+    } else if (id === 'CHNL' && body + 2 <= dv.byteLength) {
+      meta.channels = dv.getUint16(body);
+    } else if (id === 'CMPR' && body + 4 <= dv.byteLength && ascii(dv, body, 4) === 'DST ') {
+      meta.codec = `${meta.codec} (DST, not supported)`;
+      meta.lossless = false;
+    } else if (id === 'DSD ' && meta.sampleRate && meta.channels) {
+      meta.durationSec = (size * 8) / meta.channels / meta.sampleRate;
+      meta.bitrate = meta.sampleRate * meta.channels;
+    } else if (id === 'DIIN') {
+      parseDffChunks(dv, body, Math.min(body + size, dv.byteLength), meta);
+    } else if (id === 'DITI' && body + 4 <= dv.byteLength) {
+      meta.title = text(body);
+    } else if (id === 'DIAR' && body + 4 <= dv.byteLength) {
+      meta.artist = text(body);
+    } else if (id === 'ID3 ' && body + 10 <= dv.byteLength) {
+      parseId3(dv, body, meta);
+    }
+    at = body + size + (size % 2);
+  }
+}
+
+/** Offset just past a DSDIFF file's sound data (where trailing DIIN/ID3 chunks start), or 0. */
+export function dffSoundEnd(dv: DataView): number {
+  let at = 16;
+  while (at + 12 <= dv.byteLength) {
+    const size = u64be(dv, at + 4);
+    if (ascii(dv, at, 4) === 'DSD ') return at + 12 + size + (size % 2);
+    at = at + 12 + size + (size % 2);
+  }
+  return 0;
+}
+
+function parseDff(dv: DataView): TrackMetadata {
+  const meta: TrackMetadata = { container: 'dff', codec: 'DSD', lossless: true, bitDepth: 1 };
+  parseDffChunks(dv, 16, Math.min(dv.byteLength, 12 + u64be(dv, 4)), meta);
+  return meta;
+}
+
 function parseMp3(dv: DataView, fileSize: number): TrackMetadata {
   const meta: TrackMetadata = { container: 'mp3', codec: 'MP3', lossless: false };
   let off = 0;
-  if (ascii(dv, 0, 3) === 'ID3') {
-    const ver = dv.getUint8(3);
-    const size = ((dv.getUint8(6) & 0x7f) << 21) | ((dv.getUint8(7) & 0x7f) << 14) | ((dv.getUint8(8) & 0x7f) << 7) | (dv.getUint8(9) & 0x7f);
-    let p = 10;
-    const end = Math.min(dv.byteLength, 10 + size);
-    while (p + 10 <= end && ver >= 3) {
-      const id = ascii(dv, p, 4);
-      if (!/^[A-Z0-9]{4}$/.test(id)) break;
-      const fsize =
-        ver === 4
-          ? ((dv.getUint8(p + 4) & 0x7f) << 21) | ((dv.getUint8(p + 5) & 0x7f) << 14) | ((dv.getUint8(p + 6) & 0x7f) << 7) | (dv.getUint8(p + 7) & 0x7f)
-          : dv.getUint32(p + 4);
-      const body = p + 10;
-      if (body + fsize > dv.byteLength) break;
-      if (id === 'TIT2') meta.title = id3Text(dv, body, fsize);
-      else if (id === 'TPE1') meta.artist = id3Text(dv, body, fsize);
-      else if (id === 'TALB') meta.album = id3Text(dv, body, fsize);
-      else if (id === 'APIC') offerPicture(meta, parseApic(dv, body, fsize));
-      p = body + fsize;
-    }
-    off = 10 + size;
-  }
+  if (ascii(dv, 0, 3) === 'ID3') off = parseId3(dv, 0, meta);
   // Find the first MPEG audio frame sync.
   for (let i = off; i + 4 <= dv.byteLength && i < off + 65536; i++) {
     if (dv.getUint8(i) !== 0xff || (dv.getUint8(i + 1) & 0xe0) !== 0xe0) continue;

@@ -3,6 +3,7 @@ import { SpectrumAnalyzer } from '../dsp/spectrumAnalyzer';
 import { ToneControl, TONE_FLAT, type ToneSettings } from '../dsp/toneControl';
 import { ParametricEq, type EqBand } from '../dsp/parametricEq';
 import { Crossfeed, type CrossfeedLevel } from '../dsp/crossfeed';
+import { CONVOLUTION_PARTITION_SIZE, PartitionedConvolver, type PreparedImpulse } from '../dsp/convolution';
 import { TruePeakLimiter } from '../dsp/truePeakLimiter';
 import { dbToGain } from '../dsp/units';
 import { METER_STRIDE, MF } from '../telemetry/meterBallistics';
@@ -29,7 +30,8 @@ type Pending =
   /** A new track arrived while audio was sounding: fade out first, then swap. */
   | { kind: 'load'; channels: Float32Array[]; resume: boolean; startPos: number };
 
-export const OUTPUT_CHANNELS = 2;
+/** Worklet bus supports up to 7.1 PCM; unused channels are zeroed per block. */
+export const OUTPUT_CHANNELS = 8;
 
 /**
  * The real-time engine, as a pure class. The AudioWorklet is a thin wrapper
@@ -86,21 +88,25 @@ export class EngineCore {
   private readonly tone: ToneControl;
   private readonly eq: ParametricEq;
   private readonly crossfeed: Crossfeed;
+  private readonly convolver: PartitionedConvolver;
   private gain = 1;
   private gainTarget = 1;
   private rawGain = 1;
   private rawGainTarget = 1;
   private readonly limiter: TruePeakLimiter;
   private readonly rawDelay: DelayLine[];
+  private readonly convolutionDelay: DelayLine[];
   private analyzer: SpectrumAnalyzer | null;
   private readonly hopFraction: number;
   private readonly frame = new Float64Array(OUTPUT_CHANNELS);
+  private readonly outgoingFrame = new Float64Array(OUTPUT_CHANNELS);
+  private readonly rawFrame = new Float64Array(OUTPUT_CHANNELS);
   private readonly meterFrame = new Float32Array(METER_STRIDE);
   private mono = new Float32Array(128);
   latency: LatencyBreakdown;
   /** Look-ahead stages currently in the path, and the layout the settings ask for. */
-  private layout = { limiter: true };
-  private wanted = { limiter: true };
+  private layout = { limiter: true, convolution: false };
+  private wanted = { limiter: true, convolution: false };
   /** Layout-change dip: 0 = idle, −1 = fading out, +1 = fading in; position in samples. */
   private xfDir = 0;
   private xfPos = 0;
@@ -137,10 +143,12 @@ export class EngineCore {
     this.tone = new ToneControl(cfg.sampleRate);
     this.eq = new ParametricEq(cfg.sampleRate);
     this.crossfeed = new Crossfeed(cfg.sampleRate);
+    this.convolver = new PartitionedConvolver(cfg.sampleRate);
     this.tone.set(TONE_FLAT);
     this.latency = this.computeLatency();
-    const maxDelay = this.limiter.latencySamples;
+    const maxDelay = this.limiter.latencySamples + CONVOLUTION_PARTITION_SIZE;
     this.rawDelay = Array.from({ length: OUTPUT_CHANNELS }, () => new DelayLine(this.latency.totalSamples, maxDelay));
+    this.convolutionDelay = Array.from({ length: OUTPUT_CHANNELS }, () => new DelayLine(0, CONVOLUTION_PARTITION_SIZE));
     this.hopFraction = cfg.hopFraction;
     this.analyzer = cfg.analyzeSpectrum ? new SpectrumAnalyzer(cfg.fftSize, Math.round(cfg.fftSize * cfg.hopFraction)) : null;
   }
@@ -148,6 +156,7 @@ export class EngineCore {
   // ---- commands -----------------------------------------------------------
 
   load(channels: Float32Array[]): void {
+    this.convolver.reset();
     this.clearQueued();
     // Swapping the buffer under a sounding output is a hard step (a pop or a
     // burst of rattle between songs). Ramp down first, swap at silence.
@@ -262,6 +271,7 @@ export class EngineCore {
   }
 
   seek(sample: number): void {
+    this.convolver.reset();
     if (this.pending.kind === 'load') {
       this.pending.startPos = Math.max(0, Math.round(sample));
       return;
@@ -299,6 +309,7 @@ export class EngineCore {
     return buildLatency([
       { id: 'tone', samples: 0 },
       { id: 'eq', samples: 0 },
+      ...(L.convolution ? [{ id: 'convolution' as const, samples: CONVOLUTION_PARTITION_SIZE }] : []),
       { id: 'normalize', samples: 0 },
       ...(L.limiter ? [{ id: 'truePeakLimiter' as const, samples: this.limiter.latencySamples }] : []),
     ]);
@@ -325,9 +336,11 @@ export class EngineCore {
     const w = this.wanted;
     const l = this.layout;
     if (w.limiter && !l.limiter) this.limiter.reset();
+    if (w.convolution !== l.convolution) this.convolver.reset();
     this.layout = { ...w };
     this.latency = this.computeLatency();
     for (const d of this.rawDelay) d.setDelay(this.latency.totalSamples);
+    for (let ch = 2; ch < this.convolutionDelay.length; ch++) this.convolutionDelay[ch].setDelay(this.layout.convolution ? CONVOLUTION_PARTITION_SIZE : 0);
     this.sink.latency?.(this.latency);
   }
 
@@ -339,6 +352,16 @@ export class EngineCore {
   /** Parametric EQ (crossfaded in; minimum phase, no latency). */
   setEq(bands: readonly EqBand[], preampDb: number): void {
     this.eq.set(bands, preampDb);
+  }
+
+  /** Prepared FIR room/device correction, activated only on the Processed route. */
+  setConvolutionKernel(impulse: PreparedImpulse | null): void {
+    this.convolver.setImpulse(impulse);
+  }
+
+  setConvolutionState(wet: number, enabled: boolean): void {
+    this.convolver.setWet(wet);
+    this.want({ convolution: enabled });
   }
 
   setTone(t: ToneSettings): void {
@@ -401,11 +424,14 @@ export class EngineCore {
     if (this.mono.length < frames) this.mono = new Float32Array(frames);
 
     for (let i = 0; i < frames; i++) {
+      frame.fill(0);
+      this.outgoingFrame.fill(0);
       // --- source with declick ramp
       let l = 0;
       let r = 0;
       let outgoingL = 0;
       let outgoingR = 0;
+      let trackCrossfade = false;
       let outgoingGain = 1;
       let outgoingRawGain = 1;
       let pendingSwapGains: { gainDb: number; rawGainDb: number } | null = null;
@@ -415,22 +441,27 @@ export class EngineCore {
 
         const g = this.declick / this.declickSamples;
         if (this.pos < this.length) {
+          const samplePos = this.pos;
           l = src0[this.pos] * g;
           r = src1[this.pos] * g;
+          for (let ch = 2; ch < OUTPUT_CHANNELS; ch++) frame[ch] = (this.source[ch]?.[samplePos] ?? 0) * g;
           this.pos++;
         }
         if (this.fadeSamples > 0) {
+          trackCrossfade = true;
           // Equal-power track crossfade; the outgoing track keeps its own normalize gain.
           const t = (this.fadeIndex + 0.5) / this.fadeSamples;
           const gIn = Math.sin(t * Math.PI * 0.5);
           l *= gIn;
           r *= gIn;
+          for (let ch = 2; ch < OUTPUT_CHANNELS; ch++) frame[ch] *= gIn;
           if (this.fadePos < this.fadeLength) {
             const o0 = this.fadeSource[0];
             const o1 = this.fadeSource[1] ?? o0;
             const gOut = Math.cos(t * Math.PI * 0.5) * g;
             outgoingL = o0[this.fadePos] * gOut;
             outgoingR = o1[this.fadePos] * gOut;
+            for (let ch = 2; ch < OUTPUT_CHANNELS; ch++) this.outgoingFrame[ch] = (this.fadeSource[ch]?.[this.fadePos] ?? 0) * gOut;
             outgoingGain = this.fadeGain;
             outgoingRawGain = this.fadeRawGain;
             this.fadePos++;
@@ -490,6 +521,10 @@ export class EngineCore {
       }
       rawL = this.rawDelay[0].tick(rawL);
       rawR = this.rawDelay[1].tick(rawR);
+      for (let ch = 2; ch < OUTPUT_CHANNELS; ch++) {
+        const dry = frame[ch] * this.volume;
+        this.rawFrame[ch] = this.rawDelay[ch].tick(dry * this.rawGain + this.outgoingFrame[ch] * this.volume * outgoingRawGain);
+      }
 
       // --- processed path: (volume, applied above) → tone/balance → normalize gain → True-Peak Limiter (last)
       this.gain += (this.gainTarget - this.gain) * this.volumeCoef;
@@ -501,12 +536,19 @@ export class EngineCore {
         frame[0] += outgoingL * scale;
         frame[1] += outgoingR * scale;
       }
+      if (trackCrossfade) {
+        const scale = this.volume * outgoingGain / Math.max(1e-6, this.gain);
+        for (let ch = 2; ch < OUTPUT_CHANNELS; ch++) frame[ch] = frame[ch] * this.volume + this.outgoingFrame[ch] * scale;
+      }
       this.tone.processFrame(frame);
       if (!this.eq.isBypassed) this.eq.processFrame(frame);
       if (!this.crossfeed.isBypassed) this.crossfeed.processFrame(frame);
+      if (this.layout.convolution) {
+        this.convolver.process(frame);
+        for (let ch = 2; ch < OUTPUT_CHANNELS; ch++) frame[ch] = this.convolutionDelay[ch].tick(frame[ch]);
+      }
       if (this.gain !== 1) {
-        frame[0] *= this.gain;
-        frame[1] *= this.gain;
+        for (let ch = 0; ch < OUTPUT_CHANNELS; ch++) frame[ch] *= this.gain;
       }
       if (this.layout.limiter) this.limiter.processFrame(frame);
       if (pendingSwapGains) {
@@ -523,12 +565,16 @@ export class EngineCore {
       const m = this.mix;
       let yL = m === 1 ? frame[0] : m === 0 ? rawL : rawL + (frame[0] - rawL) * m;
       let yR = m === 1 ? frame[1] : m === 0 ? rawR : rawR + (frame[1] - rawR) * m;
+      for (let ch = 2; ch < OUTPUT_CHANNELS; ch++) {
+        frame[ch] = m === 1 ? frame[ch] : m === 0 ? this.rawFrame[ch] : this.rawFrame[ch] + (frame[ch] - this.rawFrame[ch]) * m;
+      }
 
       // --- layout-change dip (look-ahead stage switched in/out)
       if (this.xfDir !== 0) {
         const g = this.xfPos <= 0 ? 0 : this.xfPos / this.xfLen;
         yL *= g;
         yR *= g;
+        for (let ch = 2; ch < OUTPUT_CHANNELS; ch++) frame[ch] *= g;
         if (this.xfDir < 0) {
           if (--this.xfPos <= 0) {
             this.applyLayout();
@@ -547,6 +593,7 @@ export class EngineCore {
       }
       outL[i] = yL;
       if (outR !== outL) outR[i] = yR;
+      for (let ch = 2; ch < out.length; ch++) out[ch][i] = ch < OUTPUT_CHANNELS ? frame[ch] : 0;
 
       // --- metering
       const aL = Math.abs(yL);

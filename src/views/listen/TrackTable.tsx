@@ -183,11 +183,19 @@ export function TrackTable({ scope }: TrackTableProps) {
                 const s = i.summary;
                 const lufs = loudness[i.key];
                 return (
-                  <tr key={i.id} className={i.id === currentId ? 'is-current' : undefined} onDoubleClick={() => void playItem(i)}>
+                  <tr
+                    key={i.id}
+                    className={[i.id === currentId ? 'is-current' : '', i.missing ? 'is-missing' : ''].filter(Boolean).join(' ') || undefined}
+                    title={i.missing ? 'File not found on disk (moved, renamed or deleted). Rescan in Settings → Library, or import its folder again.' : undefined}
+                    onDoubleClick={() => void playItem(i)}
+                  >
                     <td className="col-n mono muted">{page * PAGE + n + 1}</td>
                     <td>
                       <button type="button" className="track-cell" onClick={() => void playItem(i)} title={`Play ${titleOf(i)}`}>
-                        <span className="track-cell__title">{titleOf(i)}</span>
+                        <span className="track-cell__title">
+                          {i.missing && <span className="missing-badge">Missing</span>}
+                          {titleOf(i)}
+                        </span>
                         <span className="track-cell__artist">{s?.artist ?? (s ? 'Unknown artist' : i.folder)}</span>
                       </button>
                     </td>

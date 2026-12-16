@@ -8,7 +8,7 @@ import { useEngineStore } from '../../state/engine.store';
 import { formatTime } from '../../components/transport/SeekBar';
 
 const historySeconds = 30;
-const chartFont = '11px ui-monospace, monospace';
+const chartFont = '12px ui-monospace, monospace';
 type Colors = ReturnType<typeof themeColors>;
 type LoudnessPoint = { at: number; momentary: number | null; shortTerm: number | null; peak: number };
 

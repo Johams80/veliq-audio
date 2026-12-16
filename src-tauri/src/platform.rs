@@ -140,6 +140,7 @@ mod other {
     pub fn device_rates(_name: &str) -> Vec<(f64, f64)> {
         Vec::new()
     }
+    pub fn device_channels(_name: &str) -> usize { 2 }
     pub fn best_physical_format(_name: &str, _rate: f64) -> Option<super::PhysFormat> {
         None
     }
@@ -159,6 +160,15 @@ mod other {
             _name: &str,
             _rate: f64,
             _frames: u32,
+            _render: Box<dyn FnMut(&mut [f64]) + Send>,
+        ) -> Result<(HalStream, bool), String> {
+            Err("direct hardware output is implemented for macOS only".into())
+        }
+        pub fn start_channels(
+            _name: &str,
+            _rate: f64,
+            _frames: u32,
+            _channels: u16,
             _render: Box<dyn FnMut(&mut [f64]) + Send>,
         ) -> Result<(HalStream, bool), String> {
             Err("direct hardware output is implemented for macOS only".into())
@@ -697,6 +707,15 @@ mod mac {
             .unwrap_or_default()
     }
 
+    /// Number of discrete output channels exposed by the device's active output streams.
+    pub fn device_channels(name: &str) -> usize {
+        find(name).map(|id| {
+            get_vec::<AudioObjectID>(id, STREAMS, OUTPUT).into_iter()
+                .filter_map(|stream| get::<AudioStreamBasicDescription>(stream, PHYS_FORMAT, GLOBAL))
+                .map(|format| format.mChannelsPerFrame as usize).sum()
+        }).unwrap_or(0)
+    }
+
     fn first_output_stream(id: AudioObjectID) -> Option<AudioObjectID> {
         get_vec::<AudioObjectID>(id, STREAMS, OUTPUT)
             .first()
@@ -889,12 +908,13 @@ mod mac {
             .map(name_of)
     }
 
-    fn asbd(fmt: StreamSampleFormat, rate: f64) -> AudioStreamBasicDescription {
-        let (flags, bits, bpf) = match fmt {
-            StreamSampleFormat::Int32 => (FLAG_SIGNED_INT | FLAG_PACKED, 32, 8),
-            StreamSampleFormat::Float64 => (FLAG_FLOAT | FLAG_PACKED, 64, 16),
-            StreamSampleFormat::Float32 => (FLAG_FLOAT | FLAG_PACKED, 32, 8),
+    fn asbd(fmt: StreamSampleFormat, rate: f64, channels: u16) -> AudioStreamBasicDescription {
+        let (flags, bits, bytes_per_sample) = match fmt {
+            StreamSampleFormat::Int32 => (FLAG_SIGNED_INT | FLAG_PACKED, 32, 4),
+            StreamSampleFormat::Float64 => (FLAG_FLOAT | FLAG_PACKED, 64, 8),
+            StreamSampleFormat::Float32 => (FLAG_FLOAT | FLAG_PACKED, 32, 4),
         };
+        let bpf = bytes_per_sample * channels as u32;
         AudioStreamBasicDescription {
             mSampleRate: rate,
             mFormatID: LPCM,
@@ -902,7 +922,7 @@ mod mac {
             mBytesPerPacket: bpf,
             mFramesPerPacket: 1,
             mBytesPerFrame: bpf,
-            mChannelsPerFrame: 2,
+            mChannelsPerFrame: channels as u32,
             mBitsPerChannel: bits,
             mReserved: 0,
         }
@@ -926,6 +946,7 @@ mod mac {
         render: Box<dyn FnMut(&mut [f64]) + Send>,
         stats: std::sync::Arc<super::IoStats>,
         format: StreamSampleFormat,
+        channels: usize,
         scratch: Vec<f64>,
     }
 
@@ -972,7 +993,7 @@ mod mac {
             4
         };
         let n = (bufs[0].mDataByteSize as usize / elem_bytes)
-            .min(frames * 2)
+            .min(frames * ctx.channels)
             .min(ctx.scratch.len());
         let out = &mut ctx.scratch[..n];
         let render = &mut ctx.render;
@@ -1056,7 +1077,11 @@ mod mac {
             frames: u32,
             render: Box<dyn FnMut(&mut [f64]) + Send>,
         ) -> Result<HalStream, String> {
-            Self::start_tries(name, rate, frames, render, 1).map(|(s, _)| s)
+            Self::start_tries(name, rate, frames, 2, render, 1).map(|(s, _)| s)
+        }
+
+        pub fn start_once_channels(name: &str, rate: f64, frames: u32, channels: u16, render: Box<dyn FnMut(&mut [f64]) + Send>) -> Result<HalStream, String> {
+            Self::start_tries(name, rate, frames, channels, render, 1).map(|(s, _)| s)
         }
 
         pub fn start(
@@ -1065,13 +1090,18 @@ mod mac {
             frames: u32,
             render: Box<dyn FnMut(&mut [f64]) + Send>,
         ) -> Result<(HalStream, bool), String> {
-            Self::start_tries(name, rate, frames, render, 30)
+            Self::start_tries(name, rate, frames, 2, render, 30)
+        }
+
+        pub fn start_channels(name: &str, rate: f64, frames: u32, channels: u16, render: Box<dyn FnMut(&mut [f64]) + Send>) -> Result<(HalStream, bool), String> {
+            Self::start_tries(name, rate, frames, channels, render, 30)
         }
 
         fn start_tries(
             name: &str,
             rate: f64,
             frames: u32,
+            channels: u16,
             render: Box<dyn FnMut(&mut [f64]) + Send>,
             max_tries: u32,
         ) -> Result<(HalStream, bool), String> {
@@ -1124,11 +1154,11 @@ mod mac {
                         last_err = format!("could not bind to “{name}” (CoreAudio error {st})");
                         continue;
                     }
-                    let st = au_set(unit, AU_STREAM_FORMAT, SCOPE_INPUT, &asbd(fmt, rate));
+                    let st = au_set(unit, AU_STREAM_FORMAT, SCOPE_INPUT, &asbd(fmt, rate, channels));
                     if st != 0 {
                         unsafe { AudioComponentInstanceDispose(unit) };
                         last_err = format!(
-                            "could not set {} stereo on “{name}” (CoreAudio error {st})",
+                            "could not set {} {channels}-channel PCM on “{name}” (CoreAudio error {st})",
                             fmt.label()
                         );
                         continue;
@@ -1140,7 +1170,8 @@ mod mac {
                         render: opt_render.take().expect("render closure"),
                         stats: stats.clone(),
                         format: fmt,
-                        scratch: vec![0.0f64; MAX_FRAMES * 2],
+                        channels: channels as usize,
+                        scratch: vec![0.0f64; MAX_FRAMES * channels as usize],
                     }));
                     let cb = AURenderCallbackStruct {
                         inputProc: Some(render_cb),

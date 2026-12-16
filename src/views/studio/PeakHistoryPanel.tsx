@@ -89,7 +89,7 @@ function drawMaximum(s: CanvasSurface, colors: Colors, maximum: Pair): void {
   for (const channel of [0, 1] as const) {
     const x = width * (channel === 0 ? 0.25 : 0.75);
     ctx.fillStyle = colors.muted;
-    ctx.font = '11px ui-monospace, monospace';
+    ctx.font = '12px ui-monospace, monospace';
     ctx.fillText(channel === 0 ? 'Left peak hold' : 'Right peak hold', x, height * 0.3);
     ctx.fillStyle = channel === 0 ? colors.primary : colors.secondary;
     ctx.font = '600 15px ui-monospace, monospace';
@@ -116,7 +116,7 @@ function drawHistory(s: CanvasSurface, colors: Colors, points: Point[], mode: Mo
   const x = (offset: number) => right - offset / historySeconds * (right - left);
   ctx.fillStyle = colors.base;
   ctx.fillRect(0, 0, width, height);
-  ctx.font = '10px ui-monospace, monospace';
+  ctx.font = '11.5px ui-monospace, monospace';
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'right';
   for (const db of (limit ? [0, floor / 4, floor / 2, floor * 0.75, floor] : [0, -12, -24, -36, -48, -60])) {

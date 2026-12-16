@@ -1,6 +1,7 @@
 import type { OutputAnalysisFrame } from '../telemetry/outputAnalysis';
 import type { CrossfeedLevel } from '../dsp/crossfeed';
 import type { EqBand } from '../dsp/parametricEq';
+import type { PreparedImpulse } from '../dsp/convolution';
 import type { RingBuffers } from '../telemetry/ringBuffer';
 
 export type AbMode = 'processed' | 'raw';
@@ -32,6 +33,8 @@ export type EngineCommand =
   | { type: 'outputAnalysis'; enabled: boolean }
   | { type: 'tone'; bassDb: number; trebleDb: number; balance: number }
   | { type: 'eq'; bands: EqBand[]; preampDb: number }
+  | { type: 'convolution'; impulse: PreparedImpulse | null }
+  | { type: 'convolutionState'; wet: number; enabled: boolean }
   | { type: 'crossfeed'; level: CrossfeedLevel }
   /** Processed-path gain (loudness normalization), dB. */
   | { type: 'gain'; db: number }

@@ -5,6 +5,7 @@ import type { EngineCoreConfig } from '../../src/audio/engine/protocol';
 import { MF } from '../../src/audio/telemetry/meterBallistics';
 import { gainToDb } from '../../src/audio/dsp/units';
 import { denseTruePeak, sine, whiteNoise } from '../helpers/signals';
+import { CONVOLUTION_PARTITION_SIZE, prepareImpulse } from '../../src/audio/dsp/convolution';
 
 const SR = 48000;
 const BLOCK = 128;
@@ -62,6 +63,24 @@ function startedCore(src: Float32Array[], cfg = config()) {
 }
 
 describe('EngineCore — latency-compensated A/B', () => {
+  it('includes the FIR hop in chain latency and keeps Raw sample-aligned', () => {
+    const x = sine(SR, 440, SR, 0.1);
+    const rec = recordingSink();
+    const core = new EngineCore(config(), rec.sink);
+    core.load([x, x]);
+    core.setConvolutionKernel(prepareImpulse(Float32Array.of(1)));
+    core.setConvolutionState(1, true);
+    core.setAb('raw');
+    core.setVolumeDb(0);
+    core.snapVolume();
+    core.play();
+    const [out] = render(core, 200);
+    const latency = core.latency.totalSamples;
+    expect(core.latency.stages.some((s) => s.stage.includes('FIR convolution') && s.samples === CONVOLUTION_PARTITION_SIZE)).toBe(true);
+    const from = Math.round((APP_CONFIG.audio.declickMs / 1000) * SR) + CONVOLUTION_PARTITION_SIZE + 2;
+    for (let i = from; i < 20_000; i++) expect(out[i + latency]).toBeCloseTo(x[i]!, 5);
+  });
+
   it('Raw Original output is the source delayed by exactly the chain latency', () => {
     const x = sine(SR, 440, SR, 0.25);
     const { core } = startedCore([x, x]);

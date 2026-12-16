@@ -117,7 +117,7 @@ export const APP_CONFIG = {
         { lufs: -23, hint: 'Broadcast' },
       ] as const,
     },
-    nativeOnlyExtensions: ['aif', 'aiff', 'aifc'] as const,
+    nativeOnlyExtensions: ['aif', 'aiff', 'aifc', 'dsf', 'dff'] as const,
     browserOnlyExtensions: ['opus'] as const,
     supportedExtensions: ['wav', 'flac', 'mp3', 'ogg', 'oga', 'm4a', 'aac', 'mp4'] as const,
   },

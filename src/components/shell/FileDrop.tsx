@@ -2,15 +2,31 @@ import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type Rea
 import { supportedFileExtensions } from '../../audio/io/decode';
 import { filesFromDataTransfer, filesFromInput, supportsFolderInput, type IncomingFile } from '../../audio/io/folderScan';
 import { useEngineStore } from '../../state/engine.store';
-import { useLibraryStore } from '../../state/library.store';
+import { useLibraryStore, type LibraryItem } from '../../state/library.store';
+import { isTauri, listen } from '../../platform/tauri';
 
 const acceptedFiles = () => supportedFileExtensions().map((ext) => `.${ext}`).join(',');
 
 /** Adds files to the library; loads the first new one if nothing is loaded yet. */
 export async function ingestFiles(files: Iterable<IncomingFile | File>): Promise<void> {
-  const added = useLibraryStore.getState().addFiles(files);
+  await afterImport(useLibraryStore.getState().addFiles(files));
+}
+
+async function afterImport(added: LibraryItem[]): Promise<void> {
   const engine = useEngineStore.getState();
   if (added[0] && engine.track === null && engine.status !== 'loading') await engine.loadItem(added[0]);
+}
+
+/**
+ * Native app: pick with the system dialog. The library keeps the files' paths and reads them
+ * from disk; nothing is copied. A picked folder is remembered for Rescan.
+ */
+export async function importNative(folder: boolean): Promise<void> {
+  try {
+    await afterImport(await useLibraryStore.getState().importNative(folder));
+  } catch (e) {
+    useEngineStore.setState({ error: `Import failed: ${e instanceof Error ? e.message : String(e)}` });
+  }
 }
 
 export interface FilePickerButtonProps {
@@ -29,6 +45,13 @@ export function FilePickerButton({ mode = 'files', label, className = 'btn' }: F
     if (folder && input.current) input.current.setAttribute('webkitdirectory', '');
   }, [folder]);
 
+  if (isTauri()) {
+    return (
+      <button type="button" className={className} onClick={() => void importNative(folder)}>
+        {label ?? (folder ? 'Open folder…' : 'Open files…')}
+      </button>
+    );
+  }
   if (folder && !supportsFolderInput()) return null;
   return (
     <>
@@ -79,9 +102,11 @@ export function ImportMenu({ label, className = 'btn' }: { label: ReactNode; cla
     };
   }, [open]);
 
+  const native = isTauri();
   const pick = (input: HTMLInputElement | null) => {
     setOpen(false);
-    input?.click();
+    if (native) void importNative(input === folder.current);
+    else input?.click();
   };
   const onChange = (e: ChangeEvent<HTMLInputElement>) => {
     if (e.target.files) void ingestFiles(filesFromInput(e.target.files));
@@ -95,7 +120,7 @@ export function ImportMenu({ label, className = 'btn' }: { label: ReactNode; cla
         className={className}
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => (folders ? setOpen((o) => !o) : files.current?.click())}
+        onClick={() => (folders || native ? setOpen((o) => !o) : files.current?.click())}
       >
         {label}
       </button>
@@ -120,6 +145,33 @@ export function FileDrop({ children }: { children: ReactNode }) {
   const [over, setOver] = useState(false);
   const depth = useRef(0);
   const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer.types).includes('Files');
+  const native = isTauri();
+
+  // Native app: the window reports dropped paths, so files are read from disk, never copied.
+  useEffect(() => {
+    if (!native) return;
+    const off: (() => void)[] = [];
+    let alive = true;
+    const keep = (p: Promise<() => void>) => void p.then((u) => (alive ? off.push(u) : u()));
+    keep(listen('tauri://drag-enter', () => setOver(true)));
+    keep(listen('tauri://drag-leave', () => setOver(false)));
+    keep(
+      listen<{ paths?: string[] }>('tauri://drag-drop', (payload) => {
+        setOver(false);
+        const paths = payload?.paths ?? [];
+        void useLibraryStore
+          .getState()
+          .importPaths(paths)
+          .then(afterImport)
+          .catch((e: unknown) => useEngineStore.setState({ error: `Import failed: ${e instanceof Error ? e.message : String(e)}` }));
+      }),
+    );
+    return () => {
+      alive = false;
+      off.forEach((u) => u());
+    };
+  }, [native]);
+
   return (
     <div
       className="file-drop"
@@ -137,6 +189,7 @@ export function FileDrop({ children }: { children: ReactNode }) {
         e.preventDefault();
         depth.current = 0;
         setOver(false);
+        if (native) return; // handled by the window's native drop event (paths on disk)
         // Grab entries synchronously; the DataTransfer is emptied after this handler.
         void filesFromDataTransfer(e.dataTransfer).then(ingestFiles);
       }}

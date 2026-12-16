@@ -27,6 +27,12 @@ pub struct Shared {
     /// Callbacks that took longer than their buffer's real time (would be heard as a dropout).
     pub overruns: u32,
     pub worst_callback_ratio: f32,
+    /// Frames the engine passed through as the exact samples it read from the track.
+    pub exact_frames: u64,
+    /// Frames some processing stage changed.
+    pub processed_frames: u64,
+    /// Frames requantized with TPDF dither to the hardware word length.
+    pub dithered_frames: u64,
 }
 
 impl Default for Shared {
@@ -48,6 +54,9 @@ impl Default for Shared {
             latency: None,
             overruns: 0,
             worst_callback_ratio: 0.0,
+            exact_frames: 0,
+            processed_frames: 0,
+            dithered_frames: 0,
         }
     }
 }
@@ -76,6 +85,9 @@ impl Shared {
         self.latency = None;
         self.overruns = 0;
         self.worst_callback_ratio = 0.0;
+        self.exact_frames = 0;
+        self.processed_frames = 0;
+        self.dithered_frames = 0;
         spare.output_analysis = pending_analysis;
         spare.column_len = column_len;
     }
@@ -101,6 +113,11 @@ impl CallbackSink {
 
     pub fn output_analysis(&mut self, frame: OutputAnalysisFrame) {
         OutputAnalysisFrame::merge(&mut self.local.output_analysis, frame);
+    }
+
+    /// The output stage requantized `frames` frames with dither.
+    pub fn dithered(&mut self, frames: usize) {
+        self.local.dithered_frames += frames as u64;
     }
 
     pub fn note_callback_time(&mut self, ratio: f32) {
@@ -143,6 +160,9 @@ impl CallbackSink {
             }
             s.overruns += l.overruns;
             s.worst_callback_ratio = s.worst_callback_ratio.max(l.worst_callback_ratio);
+            s.exact_frames += l.exact_frames;
+            s.processed_frames += l.processed_frames;
+            s.dithered_frames += l.dithered_frames;
             let (position, playing) = (l.position, l.playing);
             l.peak = [0.0; 2];
             l.sq = [0.0; 2];
@@ -154,6 +174,9 @@ impl CallbackSink {
             l.latency = None;
             l.overruns = 0;
             l.worst_callback_ratio = 0.0;
+            l.exact_frames = 0;
+            l.processed_frames = 0;
+            l.dithered_frames = 0;
             l.position = position;
             l.playing = playing;
         }
@@ -196,5 +219,10 @@ impl Sink for CallbackSink {
 
     fn gapless_advanced(&mut self) {
         self.local.gapless_track_id = self.queued_track_id.take();
+    }
+
+    fn fidelity(&mut self, exact: u32, processed: u32) {
+        self.local.exact_frames += exact as u64;
+        self.local.processed_frames += processed as u64;
     }
 }

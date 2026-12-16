@@ -144,6 +144,8 @@ describe('Diagnostics renders truthful capability badges', () => {
     await renderApp();
     await act(async () => useUiStore.getState().setTab('settings'));
     await act(async () => useUiStore.getState().setSubTab('settings', 'system'));
+    // System opens on Health; the capability list is its own view.
+    await act(async () => fireEvent.click(screen.getByRole('tab', { name: 'Capabilities' })));
     const row = document.querySelector('[data-cap="output.exclusive"] [data-status]');
     expect(row?.getAttribute('data-status')).toBe('UNSUPPORTED_ON_PLATFORM');
     expect(document.querySelectorAll('[data-status="REALTIME_WASM"]').length).toBe(0);

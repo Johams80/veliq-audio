@@ -1,7 +1,10 @@
+import { isNativeFile, pickNative, scanEntryFile, scanNative, statNative, type LibraryFile } from '../platform/nativeFile';
+import { isTauri } from '../platform/tauri';
 import { create } from 'zustand';
 import { APP_CONFIG } from '../config/app.config';
-import { isSupportedFileName, sniffMetadata } from '../audio/io/decode';
+import { isSupportedFileName, sniffMetadata, supportedFileExtensions } from '../audio/io/decode';
 import { folderOf, naturalCompare, type IncomingFile } from '../audio/io/folderScan';
+import { decodeCueText, parseCue, regionSeconds, regionsOf, stem, type CueRegion } from '../audio/io/cue';
 import { loadPersisted, savePersisted } from './persist';
 import { openLibraryStorage, readLibrary, writeLibrary, type LibraryArchive } from './libraryStorage';
 
@@ -24,7 +27,8 @@ export interface TrackSummary {
 
 export interface LibraryItem {
   id: string;
-  file: File;
+  /** The audio: a file on disk (native app) or a browser File (web). */
+  file: LibraryFile;
   name: string;
   /** Path relative to the picked/dropped root ("Album/01 Track.flac"). */
   path: string;
@@ -35,6 +39,10 @@ export interface LibraryItem {
   /** Stable identity across sessions (favorites, playlists, loudness cache). */
   key: string;
   summary?: TrackSummary;
+  /** A CUE sheet track: this part of `file` only (the key is the file's key + "#track"). */
+  cue?: CueRegion;
+  /** The file on disk was not found at the last check (moved, renamed or deleted). */
+  missing?: boolean;
 }
 
 export interface Playlist {
@@ -72,6 +80,17 @@ export interface LibraryState {
   crossfadeSec: number;
   setCrossfadeSec(sec: number): void;
   addFiles(files: Iterable<IncomingFile | File>): LibraryItem[];
+  /** Native app: library folders VELIQ rescans (absolute paths). */
+  roots: string[];
+  /** Native picker: a folder (remembered as a library folder) or files. Resolves to the tracks added. */
+  importNative(folder: boolean): Promise<LibraryItem[]>;
+  /** Files or folders dropped on the window (absolute paths). */
+  importPaths(paths: string[]): Promise<LibraryItem[]>;
+  /** Scan the library folders again (new files are added) and re-check every file. */
+  rescan(): Promise<void>;
+  removeRoot(path: string): void;
+  /** Mark tracks whose file is no longer on disk. */
+  checkFiles(): Promise<void>;
   remove(id: string): void;
   clear(): void;
   enqueue(id: string): void;
@@ -140,6 +159,14 @@ const persisted = loadPersisted('library', {
   crossfadeSec: 0,
 });
 
+const ROOTS_KEY = 'libraryRoots';
+const savedRoots = loadPersisted<{ roots: string[] }>(ROOTS_KEY, { roots: [] }).roots;
+
+/** The file a track plays: its own key, or for a CUE track the image's key. */
+function imageKeyOf(item: LibraryItem): string {
+  return item.cue ? item.key.slice(0, item.key.lastIndexOf('#')) : item.key;
+}
+
 const SCAN_BATCH_SIZE = 24;
 const SCAN_FLUSH_MS = 150;
 const IDB_DEBOUNCE_MS = 300;
@@ -192,11 +219,12 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
         const it = items[i++];
         try {
           const m = await sniffMetadata(it.file);
+          const cue = it.cue;
           pendingSummaries.set(it.id, {
-            title: m.title,
-            artist: m.artist,
-            album: m.album,
-            durationSec: m.durationSec,
+            title: cue?.title ?? m.title,
+            artist: cue?.performer ?? m.artist,
+            album: cue?.album ?? m.album,
+            durationSec: cue ? regionSeconds(cue, m.durationSec) : m.durationSec,
             durationEstimated: m.durationEstimated,
             codec: m.codec,
             sampleRate: m.sampleRate,
@@ -215,6 +243,64 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
     flushBatch();
+  };
+
+  const addRoots = (paths: string[]) => {
+    const roots = get().roots;
+    // a folder inside a library folder is already covered
+    const fresh = paths.filter((p) => !roots.some((r) => p === r || p.startsWith(r.endsWith('/') ? r : `${r}/`)));
+    if (fresh.length === 0) return;
+    const merged = [...roots.filter((r) => !fresh.some((p) => r.startsWith(p.endsWith('/') ? p : `${p}/`))), ...fresh];
+    set({ roots: merged });
+    savePersisted(ROOTS_KEY, { roots: merged });
+  };
+
+  /**
+   * Split album images into their CUE sheet tracks: each image item is replaced, in place (list
+   * and queue), by one item per track that plays only its part of the file. The sheet must sit
+   * in the same folder; its FILE name matches the image by name without extension.
+   */
+  const applyCueSheets = async (sheets: IncomingFile[]) => {
+    for (const { file, path } of sheets) {
+      let sheet;
+      try {
+        sheet = parseCue(decodeCueText(await file.arrayBuffer()));
+      } catch {
+        continue;
+      }
+      const folder = folderOf(path);
+      for (const f of sheet.files) {
+        const want = stem(f.name);
+        const image = get().items.find((it) => !it.cue && it.folder === folder && stem(it.name) === want);
+        if (!image) continue;
+        const known = new Set(get().items.map((it) => it.key));
+        const split: LibraryItem[] = regionsOf(sheet, f)
+          .filter((r) => !known.has(`${image.key}#${r.track}`))
+          .map((r) => ({
+            ...image,
+            id: `${image.key}#${r.track}`,
+            key: `${image.key}#${r.track}`,
+            name: `${String(r.track).padStart(2, '0')} ${r.title ?? image.name}`,
+            cue: r,
+            summary: undefined,
+          }));
+        set((s) => {
+          const at = s.items.findIndex((it) => it.id === image.id);
+          if (at < 0) return s;
+          const items = [...s.items];
+          items.splice(at, 1, ...split);
+          const q = s.queue.indexOf(image.id);
+          const queue = q < 0 ? s.queue : [...s.queue.slice(0, q), ...split.map((x) => x.id), ...s.queue.slice(q + 1)];
+          return {
+            items,
+            queue,
+            history: s.history.filter((h) => h !== image.id),
+            currentId: s.currentId === image.id ? (split[0]?.id ?? null) : s.currentId,
+          };
+        });
+        if (split.length) void scan(split);
+      }
+    }
   };
 
   return {
@@ -245,17 +331,25 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
 
     addFiles: (files) => {
       const incoming: IncomingFile[] = Array.from(files, (f) => (f instanceof File ? { file: f, path: f.webkitRelativePath || f.name } : f));
+      const cueSheets = incoming.filter(({ file }) => /\.cue$/i.test(file.name) && !file.name.startsWith('.'));
       const skippedNames: string[] = [];
       const known = new Set(getLibraryIndex(get().items).byKey.keys());
+      for (const it of get().items) if (it.cue) known.add(imageKeyOf(it));
+      // A file already in the library, now found on disk: switch the track(s) to the disk file
+      // (favorites, playlists and measurements stay; the saved copy is dropped).
+      const upgrades = new Map<string, LibraryFile>();
       const accepted = incoming
         .filter(({ file, path }) => {
           if (file.name.startsWith('.')) return false; // macOS ._ resource forks, .DS_Store
           if (!isSupportedFileName(file.name)) {
-            skippedNames.push(path);
+            if (!/\.cue$/i.test(file.name)) skippedNames.push(path);
             return false;
           }
           const key = trackKey(path, file.size);
-          if (known.has(key)) return false;
+          if (known.has(key)) {
+            if (isNativeFile(file)) upgrades.set(key, file);
+            return false;
+          }
           known.add(key);
           return true;
         })
@@ -271,12 +365,19 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
         addedAt: now,
         key: trackKey(path, file.size),
       }));
+      const upgrade = (it: LibraryItem): LibraryItem => {
+        const disk = upgrades.get(imageKeyOf(it));
+        if (!disk || !isNativeFile(disk)) return it;
+        if (isNativeFile(it.file) && it.file.nativePath === disk.nativePath && !it.missing) return it;
+        return { ...it, file: disk, missing: undefined };
+      };
       set((s) => ({
-        items: [...s.items, ...added],
+        items: [...(upgrades.size ? s.items.map(upgrade) : s.items), ...added],
         queue: [...s.queue, ...added.map((a) => a.id)],
         skipped: { count: skippedNames.length, examples: skippedNames.slice(0, 3) },
       }));
       if (added.length && typeof Blob !== 'undefined') void scan(added);
+      if (cueSheets.length) void applyCueSheets(cueSheets);
       return added;
     },
 
@@ -288,6 +389,44 @@ export const useLibraryStore = create<LibraryState>()((set, get) => {
         currentId: s.currentId === id ? null : s.currentId,
       })),
     clear: () => set({ items: [], queue: [], currentId: null, history: [] }),
+
+    roots: savedRoots,
+    importNative: async (folder) => {
+      const exts = supportedFileExtensions(true);
+      const picked = await pickNative(folder, exts);
+      if (picked.length === 0) return [];
+      if (folder) addRoots(picked);
+      return get().addFiles((await scanNative(picked, exts)).map(scanEntryFile));
+    },
+    importPaths: async (paths) => {
+      if (paths.length === 0) return [];
+      const entries = await scanNative(paths, supportedFileExtensions(true));
+      // Dropped folders become library folders too.
+      addRoots(paths.filter((p) => entries.some((e) => e.path.startsWith(p.endsWith('/') ? p : `${p}/`))));
+      return get().addFiles(entries.map(scanEntryFile));
+    },
+    rescan: async () => {
+      const roots = get().roots;
+      if (roots.length > 0) get().addFiles((await scanNative(roots, supportedFileExtensions(true))).map(scanEntryFile));
+      await get().checkFiles();
+    },
+    removeRoot: (path) => {
+      set((s) => ({ roots: s.roots.filter((r) => r !== path) }));
+      savePersisted(ROOTS_KEY, { roots: get().roots });
+    },
+    checkFiles: async () => {
+      if (!isTauri()) return;
+      const paths = [...new Set(get().items.flatMap((i) => (isNativeFile(i.file) ? [i.file.nativePath] : [])))];
+      if (paths.length === 0) return;
+      const stats = await statNative(paths);
+      const gone = new Set(paths.filter((_, k) => stats[k] === null));
+      set((s) => ({
+        items: s.items.map((i) => {
+          const missing = isNativeFile(i.file) && gone.has(i.file.nativePath);
+          return Boolean(i.missing) === missing ? i : { ...i, missing: missing || undefined };
+        }),
+      }));
+    },
     enqueue: (id) => set((s) => (s.queue.includes(id) ? s : { queue: [...s.queue, id] })),
     dequeue: (id) => set((s) => ({ queue: s.queue.filter((q) => q !== id) })),
     moveInQueue: (id, delta) =>
@@ -411,6 +550,8 @@ async function restoreAndSaveLibrary(): Promise<void> {
       loudness: mergedLoudness,
       truePeaks: mergedPeaks,
     });
+    // Files on disk may have moved since the last launch.
+    void useLibraryStore.getState().checkFiles().catch(() => undefined);
     let pending: LibraryArchive | undefined;
     if (hasLegacyCache) {
       // One-time migration: move loudness/truePeaks into IndexedDB and prune localStorage.

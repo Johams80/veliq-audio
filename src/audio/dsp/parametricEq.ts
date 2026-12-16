@@ -23,6 +23,8 @@ export interface EqBand {
 export const EQ_MAX_BANDS = 10;
 /** Bands the engine runs: the user's ten plus two for loudness compensation. */
 export const EQ_ENGINE_MAX_BANDS = 12;
+/** Maximum PCM channels the shared EQ state can process (7.1). */
+export const EQ_MAX_CHANNELS = 8;
 export const EQ_FREQ_MIN = 20;
 export const EQ_FREQ_MAX = 20000;
 export const EQ_GAIN_RANGE = 12;
@@ -136,7 +138,7 @@ function makeCascade(): Cascade {
   return {
     c: Array.from({ length: EQ_ENGINE_MAX_BANDS }, () => ({ b0: 1, b1: 0, b2: 0, a1: 0, a2: 0 })),
     count: 0,
-    st: new Float64Array(EQ_ENGINE_MAX_BANDS * 4),
+    st: new Float64Array(EQ_ENGINE_MAX_BANDS * EQ_MAX_CHANNELS * 2),
     gain: 1,
   };
 }
@@ -158,24 +160,20 @@ function updateCascade(k: Cascade, bands: readonly EqBand[], preampDb: number, f
 }
 
 function runCascade(k: Cascade, frame: Float64Array, out: Float64Array): void {
-  let l = frame[0] * k.gain;
-  let r = frame[1] * k.gain;
   const st = k.st;
-  for (let i = 0; i < k.count; i++) {
-    const { b0, b1, b2, a1, a2 } = k.c[i];
-    const o = i * 4;
-    let y = b0 * l + st[o];
-    st[o] = b1 * l - a1 * y + st[o + 1];
-    st[o + 1] = b2 * l - a2 * y;
-    l = y;
-
-    y = b0 * r + st[o + 2];
-    st[o + 2] = b1 * r - a1 * y + st[o + 3];
-    st[o + 3] = b2 * r - a2 * y;
-    r = y;
+  if (frame.length > EQ_MAX_CHANNELS) throw new RangeError(`EQ supports up to ${EQ_MAX_CHANNELS} channels`);
+  for (let ch = 0; ch < frame.length; ch++) {
+    let x = frame[ch] * k.gain;
+    for (let i = 0; i < k.count; i++) {
+      const { b0, b1, b2, a1, a2 } = k.c[i];
+      const o = (i * EQ_MAX_CHANNELS + ch) * 2;
+      const y = b0 * x + st[o];
+      st[o] = b1 * x - a1 * y + st[o + 1];
+      st[o + 1] = b2 * x - a2 * y;
+      x = y;
+    }
+    out[ch] = x;
   }
-  out[0] = l;
-  out[1] = r;
 }
 
 export class ParametricEq {
@@ -187,8 +185,8 @@ export class ParametricEq {
   private readonly step: number;
   private active = false;
   private targetFlat = true;
-  private readonly oa = new Float64Array(2);
-  private readonly ob = new Float64Array(2);
+  private readonly oa = new Float64Array(EQ_MAX_CHANNELS);
+  private readonly ob = new Float64Array(EQ_MAX_CHANNELS);
 
   constructor(sampleRate: number) {
     this.fs = sampleRate;
@@ -203,7 +201,7 @@ export class ParametricEq {
       this.active = true;
     }
     updateCascade(this.b, bands, Math.min(Math.max(preampDb, -24), 12), this.fs);
-    const activeFloats = this.b.count * 4;
+    const activeFloats = this.b.count * EQ_MAX_CHANNELS * 2;
     // Start from the running filters' state: seamless while a band is dragged.
     if (!this.fading) {
       for (let i = 0; i < activeFloats; i++) this.b.st[i] = this.a.st[i];
@@ -234,14 +232,12 @@ export class ParametricEq {
     if (!this.active) return;
     runCascade(this.a, frame, this.oa);
     if (!this.fading) {
-      frame[0] = this.oa[0];
-      frame[1] = this.oa[1];
+      for (let ch = 0; ch < frame.length; ch++) frame[ch] = this.oa[ch];
       return;
     }
     runCascade(this.b, frame, this.ob);
     const t = this.t;
-    frame[0] = this.oa[0] + (this.ob[0] - this.oa[0]) * t;
-    frame[1] = this.oa[1] + (this.ob[1] - this.oa[1]) * t;
+    for (let ch = 0; ch < frame.length; ch++) frame[ch] = this.oa[ch] + (this.ob[ch] - this.oa[ch]) * t;
     this.t += this.step;
     if (this.t >= 1) {
       const prev = this.a;

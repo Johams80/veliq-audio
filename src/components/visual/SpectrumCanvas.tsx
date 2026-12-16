@@ -49,7 +49,7 @@ export function SpectrumCanvas({ hold, reset }: { hold: boolean; reset: number }
       const x = (hz: number) => left + Math.log(hz / minHz) / ratio * (right - left);
       ctx.fillStyle = colors.base;
       ctx.fillRect(0, 0, width, height);
-      ctx.font = '10px ui-monospace, monospace';
+      ctx.font = '11.5px ui-monospace, monospace';
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'right';
       for (const level of levelMarks) {
@@ -151,7 +151,7 @@ export function SpectrumBandsCanvas() {
       const y = (db: number) => top + (3 - Math.max(-90, Math.min(3, db))) / 93 * (bottom - top);
       ctx.fillStyle = colors.base;
       ctx.fillRect(0, 0, width, height);
-      ctx.font = '10px ui-monospace, monospace';
+      ctx.font = '11.5px ui-monospace, monospace';
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'right';
       for (const db of [0, -30, -60, -90]) {

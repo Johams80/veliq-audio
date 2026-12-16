@@ -1,4 +1,8 @@
+import { LOCKED_HINT, processingReasons, useBitPerfectLocked, useBitPerfectMode } from '../../state/bitPerfect';
+import { OnOff } from '../../components/controls/OnOff';
+import { isNativeFile } from '../../platform/nativeFile';
 import { useEffect, useState, type CSSProperties } from 'react';
+import { useFidelityStore } from '../../state/fidelity.store';
 import { useShallow } from 'zustand/react/shallow';
 import { APP_CONFIG, type FftSize, type KnobFinish, type RouteProfileId } from '../../config/app.config';
 import { THEMES, THEME_GROUPS, knobFinishForTheme, type ThemeId } from '../../config/theme';
@@ -11,6 +15,7 @@ import { CapabilityBadge } from '../../components/shell/CapabilityBadge';
 import { Tabs } from '../../components/shell/Tabs';
 import { goToScreenMode } from '../../platform/screenMode.web';
 import { useEngineStore } from '../../state/engine.store';
+import { invoke, isTauri } from '../../platform/tauri';
 import { useLibraryStore } from '../../state/library.store';
 import { FilePickerButton } from '../../components/shell/FileDrop';
 import { useUiStore } from '../../state/ui.store';
@@ -31,14 +36,14 @@ export function SettingsView() {
   );
 }
 
-function Toggle({ checked, onChange, label, hint }: { checked: boolean; onChange(v: boolean): void; label: string; hint?: string }) {
+function Toggle({ checked, onChange, label, hint, disabled, title }: { checked: boolean; onChange(v: boolean): void; label: string; hint?: string; disabled?: boolean; title?: string }) {
   return (
-    <label className="setting-toggle">
+    <label className="setting-toggle" title={title}>
       <span>
         <span className="setting-row__label">{label}</span>
         {hint && <span className="muted small setting-toggle__hint">{hint}</span>}
       </span>
-      <input type="checkbox" className="switch" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <input type="checkbox" className="switch" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
     </label>
   );
 }
@@ -112,6 +117,7 @@ function PlaybackPanel() {
 }
 
 function LoudnessPanel() {
+  const locked = useBitPerfectLocked();
   const s = useEngineStore(
     useShallow((st) => ({
       normalize: st.normalize,
@@ -128,7 +134,7 @@ function LoudnessPanel() {
     <div className="grid-2">
       <section className="panel">
         <h3>Normalization</h3>
-        <Toggle label="Normalize loudness" hint="Measures each track’s loudness and true peak and sets one gain for the whole track." checked={s.normalize.enabled} onChange={(v) => s.setNormalize({ enabled: v })} />
+        <Toggle label="Normalize loudness" hint="Measures each track’s loudness and true peak and sets one gain for the whole track." checked={s.normalize.enabled} onChange={(v) => s.setNormalize({ enabled: v })} disabled={locked} title={locked ? LOCKED_HINT : undefined} />
         <div className="row">
           <PresetSelector label="Normalize mode (settings)" value={s.normalize.mode} options={MODE_PRESETS} onChange={(v) => s.setNormalize({ mode: v })} disabled={!s.normalize.enabled} />
         </div>
@@ -174,8 +180,23 @@ function LibraryPanel() {
       storageStatus: st.storageStatus,
       storageError: st.storageError,
       forgetLoudness: st.forgetLoudness,
+      roots: st.roots,
+      rescan: st.rescan,
+      removeRoot: st.removeRoot,
+      copies: st.items.filter((i) => !isNativeFile(i.file)).length,
+      missing: st.items.filter((i) => i.missing).length,
     })),
   );
+  const native = isTauri();
+  const [rescanning, setRescanning] = useState(false);
+  const rescan = async () => {
+    setRescanning(true);
+    try {
+      await lib.rescan();
+    } finally {
+      setRescanning(false);
+    }
+  };
   return (
     <div className="grid-2">
       <section className="panel">
@@ -190,7 +211,39 @@ function LibraryPanel() {
             Clear library
           </button>
         </div>
-        <p className="small muted">VELIQ saves a local copy of imported files and restores the queue on startup. Clearing the library removes those copies.</p>
+        {native ? (
+          <>
+            <p className="small muted">
+              VELIQ remembers where your files are and plays them straight from disk; nothing is copied. Clearing the library forgets the tracks, never your files.
+            </p>
+            {lib.roots.length > 0 && (
+              <ul className="library-roots small mono" data-k="library-roots">
+                {lib.roots.map((r) => (
+                  <li key={r}>
+                    <span title={r}>{r}</span>
+                    <button type="button" className="btn btn--small" onClick={() => lib.removeRoot(r)} aria-label={`Stop watching ${r}`}>
+                      Remove
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="row">
+              <button type="button" className="btn" onClick={() => void rescan()} disabled={rescanning || lib.itemsCount + lib.roots.length === 0}>
+                {rescanning ? 'Rescanning…' : 'Rescan'}
+              </button>
+              {lib.missing > 0 && <span className="small notice">{lib.missing} track{lib.missing === 1 ? '' : 's'} not found on disk</span>}
+            </div>
+            {lib.copies > 0 && (
+              <p className="small notice" data-k="library-copies">
+                {lib.copies} track{lib.copies === 1 ? ' was' : 's were'} imported before VELIQ read files from disk and {lib.copies === 1 ? 'is' : 'are'} still stored as a copy. Open {lib.copies === 1 ? 'its' : 'their'} folder again: the
+                tracks switch to the files on disk (favorites, playlists and loudness stay) and the copies are freed.
+              </p>
+            )}
+          </>
+        ) : (
+          <p className="small muted">VELIQ saves a local copy of imported files and restores the queue on startup. Clearing the library removes those copies.</p>
+        )}
         {lib.storageStatus === 'saving' && <p className="small muted" role="status">Saving library…</p>}
         {lib.storageError && <p className="notice small" role="alert">Library storage failed. Recent changes may only last for this session. {lib.storageError}</p>}
       </section>
@@ -210,6 +263,7 @@ function LibraryPanel() {
 
 /** Native app: exclusive mode, the real-time buffer and what the hardware actually runs at. */
 function NativeOutputPanel() {
+  const locked = useBitPerfectLocked();
   const s = useEngineStore(
     useShallow((st) => ({
       native: st.native,
@@ -219,9 +273,11 @@ function NativeOutputPanel() {
       exclusive: st.exclusive,
       setExclusive: st.setExclusive,
       setUpsample: st.setUpsample,
+      trackMeta: st.track?.metadata ?? null,
     })),
   );
   const n = s.native;
+  const dsd = s.trackMeta && (s.trackMeta.container === 'dsf' || s.trackMeta.container === 'dff') ? s.trackMeta : null;
   const excl = s.capabilities.find((c) => c.id === 'output.exclusive');
   if (!n) return null;
   const khz = (hz: number) => (hz > 0 ? `${+(hz / 1000).toFixed(1)} kHz` : '—');
@@ -240,6 +296,7 @@ function NativeOutputPanel() {
           <tr>
             <td>File → stream → hardware</td>
             <td data-k="native-rates">
+              {dsd ? `${dsd.codec} (${((dsd.sampleRate ?? 0) / 1e6).toFixed(4)} MHz 1-bit) → PCM ` : ''}
               {khz(n.sourceRate)} → {khz(n.streamRate)} → {n.deviceRate > 0 ? khz(n.deviceRate) : 'not reported'}
               {n.converted
                 ? ' (converted: the device cannot run at the file’s rate)'
@@ -251,9 +308,14 @@ function NativeOutputPanel() {
             </td>
           </tr>
           <tr>
+            <td>Channel layout</td>
+            <td data-k="native-channels">{n.streamChannels} discrete output channels</td>
+          </tr>
+          <tr>
             <td>Bit depth</td>
             <td data-k="native-bits">
               engine 64-bit float math → {n.streamBits ? `${n.streamBits}-bit ${n.streamFloat ? 'float' : 'integer'}` : '32-bit float'} stream → {n.deviceBits ? `${n.deviceBits}-bit ${n.deviceFloat ? 'float' : 'integer'} reported at the hardware` : 'hardware format not reported'}
+              {n.deviceBits > 0 && n.deviceBits <= 24 && !n.deviceFloat ? ` · TPDF dither to ${n.deviceBits}-bit only when the signal is processed` : ''}
             </td>
           </tr>
           <tr>
@@ -286,13 +348,57 @@ function NativeOutputPanel() {
         <p className="small muted">Exclusive output is implemented for macOS in this build.</p>
       )}
       {n.error && <p className="notice small">{n.error}</p>}
-      <label className="toggle">
-        <input type="checkbox" checked={n.upsample} onChange={(e) => void s.setUpsample(e.target.checked)} />
-        <span>
-          Opt in to band-limited upsampling by a supported integer multiple before processing. With this off, VELIQ requests the source rate when the device supports it.
-        </span>
-      </label>
+      <div className="setting-rows">
+        <div className="setting-row">
+          <div>
+            <div className="setting-row__label">Upsampling</div>
+            <div className="muted small">
+              Band-limited upsampling by a supported integer multiple before processing (linear phase, flat to 20 kHz, images and aliases below −160 dB). Off: VELIQ requests the source rate when the device supports it.
+            </div>
+          </div>
+          <span title={locked ? LOCKED_HINT : undefined}>
+            <OnOff label="Upsampling" value={n.upsample} onChange={(v) => void s.setUpsample(v)} disabled={locked} />
+          </span>
+        </div>
+        <BitPerfectControl />
+      </div>
     </section>
+  );
+}
+
+/** One switch for a bit-perfect chain, plus the engine's measured verdict. */
+function BitPerfectControl() {
+  const mode = useBitPerfectMode();
+  const fidelity = useFidelityStore((st) => st.fidelity);
+  const dithered = useFidelityStore((st) => st.dithered);
+  // A string, so the selector result is stable between renders.
+  const reasons = useEngineStore((st) => processingReasons(st, dithered).join('; '));
+  return (
+    <>
+      <div className="setting-row">
+        <div>
+          <div className="setting-row__label">Bit-perfect mode</div>
+          <div className="muted small">
+            Turns off normalize, loudness compensation, tone, EQ, crossfeed, convolution and upsampling so the file reaches the DAC untouched. While it is on, those settings are locked; Off restores them.
+          </div>
+        </div>
+        <OnOff
+          label="Bit-perfect mode"
+          value={mode.on}
+          disabled={mode.on && !mode.canRestore}
+          onChange={(v) => {
+            if (v !== mode.on) void mode.toggle();
+          }}
+        />
+      </div>
+      <p className="small muted" data-k="native-fidelity">
+        {fidelity === 'bit-perfect'
+          ? 'Verified bit-perfect: every sample leaves VELIQ exactly as decoded from the file.'
+          : fidelity === 'processed'
+            ? `Processed${reasons ? `: ${reasons}` : ''}.`
+            : 'Play a track to verify the output.'}
+      </p>
+    </>
   );
 }
 
@@ -633,6 +739,7 @@ const SYSTEM_VIEWS = [
   { id: 'health', label: 'Health' },
   { id: 'engine', label: 'Engine' },
   { id: 'capabilities', label: 'Capabilities' },
+  { id: 'remote', label: 'Remote' },
 ] as const;
 type SystemView = (typeof SYSTEM_VIEWS)[number]['id'];
 
@@ -657,9 +764,48 @@ function SystemPanel() {
           </div>
         )}
         {view === 'capabilities' && <CapabilitiesPanel />}
+        {view === 'remote' && <RemotePanel />}
       </div>
     </div>
   );
+}
+
+function RemotePanel() {
+  const native = isTauri();
+  const eq = useEngineStore((st) => st.eq);
+  const [remote, setRemote] = useState<{ active: boolean; url?: string; pairingCode?: string }>({ active: false });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (native) void invoke<typeof remote>('remote_status').then(setRemote).catch(() => undefined);
+  }, [native]);
+  const start = async () => {
+    setBusy(true); setError(null);
+    try { setRemote(await invoke<typeof remote>('remote_start')); }
+    catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  };
+  const stop = async () => {
+    setBusy(true);
+    try { await invoke('remote_stop'); setRemote({ active: false }); }
+    catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  };
+  return <section className="panel remote-panel">
+    <h3>EQ remote</h3>
+    {!native ? <p className="small muted">A phone remote is available when VELIQ is running in its native desktop app.</p> : <>
+      <p className="small muted">Control the active 10-band EQ from a phone browser on the same Wi‑Fi. The LAN listener stays off until you start it. Pairing is one-time for each server session.</p>
+      {remote.active ? <>
+        <div className="setting-row"><span className="setting-row__label">Open this address on your phone</span><code>{remote.url}</code></div>
+        <div className="setting-row"><span className="setting-row__label">One-time pairing code</span><code className="remote-panel__code">{remote.pairingCode}</code></div>
+        <p className="small muted">Enter the code on the phone. Keep the remote active only while you need it.</p>
+        <button type="button" className="btn btn--small" disabled={busy} onClick={() => void stop()}>Stop remote</button>
+      </> : <button type="button" className="btn btn--small" disabled={busy} onClick={() => void start()}>{busy ? 'Starting…' : 'Start phone remote'}</button>}
+      {error && <p role="alert" className="small" style={{ color: 'var(--danger)' }}>{error}</p>}
+      <p className="small muted">EQ changes from the paired phone update the active device profile and local EQ settings.</p>
+      <span className="muted small">{eq.bands.length} / 10 bands ready</span>
+    </>}
+  </section>;
 }
 
 function SignalPathPanel() {

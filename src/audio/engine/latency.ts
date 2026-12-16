@@ -2,15 +2,15 @@ import type { LatencyBreakdown, LatencyStage } from './protocol';
 
 /**
  * The real-time signal chain, in order. VELIQ is a pure playback path: nothing
- * here restores, enhances or re-shapes the music. Tone is bypassed exactly when
- * flat, normalize never boosts past the song's own headroom, and the limiter is
- * only a safety net against inter-sample overs.
+ * Tone and EQ are bypassed exactly when flat; convolution applies an explicitly
+ * loaded room/device impulse; normalization and the limiter retain their roles.
  *
  * A stage that is not active contributes nothing (no placeholder processing, no fake latency).
  */
 export const SIGNAL_CHAIN = [
   { id: 'tone', label: 'Tone & balance (bit-exact bypass when flat)', phase: 1 },
   { id: 'eq', label: 'Parametric EQ (bit-exact bypass when flat, no latency)', phase: 1 },
+  { id: 'convolution', label: 'Partitioned FIR convolution (128-sample hop)', phase: 1 },
   { id: 'normalize', label: 'Clean normalize gain (never into the limiter)', phase: 1 },
   { id: 'truePeakLimiter', label: 'True-Peak Limiter — safety net (4× oversampled, look-ahead)', phase: 1 },
 ] as const;
@@ -27,7 +27,7 @@ export interface ActiveStage {
 
 /**
  * Builds the latency breakdown in canonical chain order. The A/B raw path is
- * delayed by `totalSamples`, so the limiter's look-ahead is compensated automatically.
+ * delayed by `totalSamples`, so every algorithmic delay is compensated automatically.
  */
 export function buildLatency(active: ActiveStage[]): LatencyBreakdown {
   const stages: LatencyStage[] = [];

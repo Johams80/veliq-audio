@@ -1,9 +1,10 @@
+import type { LibraryFile } from '../../platform/nativeFile';
 /**
  * Collects audio files from file pickers, folder pickers and drag-and-drop
  * (including dropped folders, walked recursively).
  */
 export interface IncomingFile {
-  file: File;
+  file: LibraryFile;
   /** Path relative to the picked/dropped root, e.g. "Album/01 Track.flac". */
   path: string;
 }

@@ -1,6 +1,9 @@
+import type { LibraryFile } from '../../platform/nativeFile';
+import type { CueRegion } from '../io/cue';
 import type { OutputAnalysisFrame } from '../telemetry/outputAnalysis';
 import type { EqBand } from '../dsp/parametricEq';
 import type { CrossfeedLevel } from '../dsp/crossfeed';
+import { prepareImpulse, resampleImpulse, type ImpulseResponse, type PreparedImpulse } from '../dsp/convolution';
 import { APP_CONFIG } from '../../config/app.config';
 import type { QuickScan } from '../dsp/loudness';
 import { decodeFile, sniffMetadata } from '../io/decode';
@@ -90,6 +93,10 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
   private queuedAnalysis: AnalysisResult | null = null;
   private sourceRate: number | null = null;
   private sinkId = 'default';
+  private convolutionSource: ImpulseResponse | null = null;
+  private convolutionRate = 0;
+  private convolutionPrepared: PreparedImpulse | null = null;
+  private convolutionGraph: Graph | null = null;
 
   // Last-known parameters, re-applied when the context is rebuilt for a new sample rate.
   private params = {
@@ -101,6 +108,7 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     tone: { bassDb: 0, trebleDb: 0, balance: 0 },
     eq: { bands: [] as EqBand[], preampDb: 0 },
     crossfeed: 0 as CrossfeedLevel,
+    convolution: { impulse: null as ImpulseResponse | null, wet: 1, enabled: false },
     gainDb: 0,
     rawGainDb: 0,
   };
@@ -194,7 +202,7 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     // Loaded lazily so the module graph stays importable in non-browser contexts (tests, SSR).
     const engineWorkletUrl = await getWorkletModuleUrl();
     await ctx.audioWorklet.addModule(engineWorkletUrl);
-    const node = new AudioWorkletNode(ctx, 'veliq-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [2] });
+    const node = new AudioWorkletNode(ctx, 'veliq-engine', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [8] });
 
     const meterRing = allocateRing(1024, METER_STRIDE, this.shared);
     const spectrumRing = this.shared ? allocateRing(96, MAX_BINS, true) : null;
@@ -306,13 +314,14 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     this.send({ type: 'tone', ...this.params.tone });
     this.send({ type: 'eq', ...this.params.eq });
     this.send({ type: 'crossfeed', level: this.params.crossfeed });
+    this.sendConvolution();
     this.send({ type: 'gain', db: this.params.gainDb });
     this.send({ type: 'rawGain', db: this.params.rawGainDb });
     if (this.sinkId !== 'default') await applySink(ctx, this.sinkId).catch(() => undefined);
     return graph;
   }
 
-  async load(file: File, opts: LoadOptions = {}): Promise<LoadedTrackInfo> {
+  async load(file: LibraryFile, opts: LoadOptions = {}): Promise<LoadedTrackInfo> {
     const seq = ++this.loadSeq;
     this.preloadSeq++;
     this.clearQueuedState();
@@ -322,7 +331,7 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     // A crossfade keeps the current graph (rebuilding it would stop the playing track).
     const graph = crossfade && this.graph ? this.graph : await this.ensureGraph(meta.sampleRate ?? null);
     if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
-    const decoded = await decodeFile(file, graph.ctx, meta, this.shared);
+    const decoded = await decodeFile(file, graph.ctx, meta, this.shared, opts.region);
     if (seq !== this.loadSeq) throw new DOMException('Load superseded', 'AbortError');
     this.sourceRate = meta.sampleRate ?? decoded.decodedRate;
     const frames = decoded.channels[0]?.length ?? 0;
@@ -366,7 +375,7 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     return this.track;
   }
 
-  async preloadNext(file: File): Promise<LoadedTrackInfo | null> {
+  async preloadNext(file: LibraryFile, opts: { region?: CueRegion } = {}): Promise<LoadedTrackInfo | null> {
     const graph = this.graph;
     if (!graph) return null;
     const pSeq = ++this.preloadSeq;
@@ -374,7 +383,7 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
     const meta = await sniffMetadata(file);
     if (pSeq !== this.preloadSeq || lSeq !== this.loadSeq || this.graph !== graph) return null;
     if (meta.sampleRate && meta.sampleRate !== graph.ctx.sampleRate) return null;
-    const decoded = await decodeFile(file, graph.ctx, meta, this.shared);
+    const decoded = await decodeFile(file, graph.ctx, meta, this.shared, opts.region);
     if (pSeq !== this.preloadSeq || lSeq !== this.loadSeq || this.graph !== graph) return null;
     const frames = decoded.channels[0]?.length ?? 0;
     const engineCopies = decoded.channels.map((c) => this.toEngineBuffer(c));
@@ -508,6 +517,35 @@ export class WebAudioWasmAdapter implements AudioEngineAdapter {
   setCrossfeed(level: CrossfeedLevel): void {
     this.params.crossfeed = level;
     this.send({ type: 'crossfeed', level });
+  }
+
+  setConvolution(impulse: ImpulseResponse | null, wet: number, enabled: boolean): void {
+    this.params.convolution = { impulse, wet: Math.max(0, Math.min(1, wet)), enabled: enabled && impulse !== null };
+    if (this.graph) this.sendConvolution();
+  }
+
+  private sendConvolution(): void {
+    const graph = this.graph;
+    if (!graph) return;
+    const { impulse, wet, enabled } = this.params.convolution;
+    let kernelNeedsSend = false;
+    if (impulse && (this.convolutionSource !== impulse || this.convolutionRate !== graph.ctx.sampleRate)) {
+      this.convolutionPrepared = prepareImpulse(resampleImpulse(impulse.left, impulse.sampleRate, graph.ctx.sampleRate), resampleImpulse(impulse.right, impulse.sampleRate, graph.ctx.sampleRate));
+      this.convolutionSource = impulse;
+      this.convolutionRate = graph.ctx.sampleRate;
+      kernelNeedsSend = true;
+    }
+    if (!impulse) {
+      kernelNeedsSend = this.convolutionSource !== null || this.convolutionPrepared !== null;
+      this.convolutionSource = null;
+      this.convolutionRate = 0;
+      this.convolutionPrepared = null;
+    }
+    if (this.convolutionGraph !== graph || kernelNeedsSend) {
+      this.send({ type: 'convolution', impulse: this.convolutionPrepared });
+      this.convolutionGraph = graph;
+    }
+    this.send({ type: 'convolutionState', wet, enabled });
   }
 
   setEq(bands: EqBand[], preampDb: number): void {

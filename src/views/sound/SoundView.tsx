@@ -1,3 +1,4 @@
+import { LOCKED_HINT, useBitPerfectLocked } from '../../state/bitPerfect';
 import { BASS_HZ, TREBLE_HZ, shelfMidpoint } from '../../audio/dsp/toneControl';
 import { ParametricEqPanel } from '../../components/sound/ParametricEqPanel';
 import { ListeningPanel } from '../../components/sound/ListeningPanel';
@@ -38,6 +39,7 @@ export function SoundView() {
 }
 
 function SoundLevelsView() {
+  const locked = useBitPerfectLocked();
   const track = useEngineStore((s) => s.track);
   const analysis = useEngineStore((s) => s.analysis);
   const tone = useEngineStore((s) => s.tone);
@@ -92,13 +94,14 @@ function SoundLevelsView() {
           <header className="card__head">
             <span className="eyebrow">Tone & balance</span>
             <span className="spacer" />
+            {locked && <span className="muted small">Locked: Bit-perfect mode</span>}
             <button type="button" className="btn btn--small" onClick={() => setTone({ bassDb: 0, trebleDb: 0, balance: 0 })} disabled={tone.bassDb === 0 && tone.trebleDb === 0 && tone.balance === 0}>
               Flat
             </button>
           </header>
           <div className="knob-row">
-            <HardwareKnob label="Bass" value={tone.bassDb} min={-12} max={12} defaultValue={0} step={0.5} size={100} onChange={(v) => setTone({ bassDb: v })} format={(v) => `${signed(v)} dB`} description={`Low-shelf midpoint at ${BASS_HZ} Hz.`} />
-            <HardwareKnob label="Treble" value={tone.trebleDb} min={-12} max={12} defaultValue={0} step={0.5} size={100} onChange={(v) => setTone({ trebleDb: v })} format={(v) => `${signed(v)} dB`} description={`High-shelf midpoint at ${trebleHz / 1000} kHz.`} />
+            <HardwareKnob label="Bass" value={tone.bassDb} min={-12} max={12} defaultValue={0} step={0.5} size={100} disabled={locked} onChange={(v) => setTone({ bassDb: v })} format={(v) => `${signed(v)} dB`} description={`Low-shelf midpoint at ${BASS_HZ} Hz.`} />
+            <HardwareKnob label="Treble" value={tone.trebleDb} min={-12} max={12} defaultValue={0} step={0.5} size={100} disabled={locked} onChange={(v) => setTone({ trebleDb: v })} format={(v) => `${signed(v)} dB`} description={`High-shelf midpoint at ${trebleHz / 1000} kHz.`} />
             <HardwareKnob
               label="Balance"
               value={tone.balance}
@@ -108,6 +111,7 @@ function SoundLevelsView() {
               step={0.02}
               size={100}
               accent="secondary"
+              disabled={locked}
               onChange={(v) => setTone({ balance: v })}
               format={(v) => (Math.abs(v) < 0.005 ? 'C' : `${v < 0 ? 'L' : 'R'} ${Math.round(Math.abs(v) * 100)}`)}
               description="Left/right balance; centre leaves both channels at full level."
@@ -126,7 +130,9 @@ function SoundLevelsView() {
                 <div className="setting-row__label">Normalize</div>
                 <div className="muted small">{normalizeSummary(normalize, staging)}</div>
               </div>
-              <OnOff label="Normalize" value={normalize.enabled} onChange={(v) => setNormalize({ enabled: v })} />
+              <span title={locked ? LOCKED_HINT : undefined}>
+                <OnOff label="Normalize" value={normalize.enabled} onChange={(v) => setNormalize({ enabled: v })} disabled={locked} />
+              </span>
               <div className="setting-row__presets">
                 <span className="muted small">Mode</span>
                 <PresetSelector label="Normalize mode" value={normalize.mode} options={MODE_PRESETS} onChange={(v) => setNormalize({ mode: v })} disabled={!normalize.enabled} />

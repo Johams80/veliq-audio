@@ -16,6 +16,8 @@ use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 use veliq_core::crossfeed::CrossfeedLevel;
+use veliq_core::dither::Dither;
+use veliq_core::convolution::PreparedImpulse;
 use veliq_core::eq::{BandKind, EqBand, EqSettings};
 use veliq_core::output_analysis::OutputAnalysisTap;
 use veliq_core::resample::resample_f64;
@@ -84,6 +86,14 @@ pub enum EngineCmd {
     Crossfeed {
         level: u8,
     },
+    Convolution {
+        left: Option<Vec<f32>>,
+        right: Option<Vec<f32>>,
+        sample_rate: u32,
+        wet: f64,
+        enabled: bool,
+    },
+    ConvolutionWet { wet: f64, enabled: bool },
 }
 
 /// One parametric EQ band as the UI sends it.
@@ -142,6 +152,8 @@ enum Cmd {
     Analyzer(Option<veliq_core::spectrum::SpectrumAnalyzer>),
     /// Parametric EQ, converted on the control thread (plain data: no allocation on the audio thread).
     Eq(EqSettings),
+    /// Prepared partitions are built on the control thread, then moved onto the audio thread.
+    Convolution(Option<PreparedImpulse>, f64, bool),
 }
 
 enum Garbage {
@@ -161,6 +173,8 @@ pub struct OutputInfo {
     pub exclusive_held: bool,
     /// Rate the stream (and engine) runs at.
     pub stream_rate: u32,
+    /// Discrete output channels configured for this stream.
+    pub stream_channels: usize,
     /// Bit depth and float/int representation of the HAL stream fed to CoreAudio/cpal.
     pub stream_bits: u32,
     pub stream_float: bool,
@@ -252,7 +266,13 @@ struct Mirror {
     fft_size: usize,
     eq: EqSettings,
     crossfeed: u8,
+    convolution: Option<ImpulseSource>,
+    convolution_wet: f64,
+    convolution_enabled: bool,
 }
+
+#[derive(Clone)]
+struct ImpulseSource { left: Vec<f32>, right: Vec<f32>, sample_rate: u32 }
 
 struct PreparedTrack {
     id: u64,
@@ -275,6 +295,7 @@ struct Control {
     stream: Option<Box<dyn std::any::Any>>,
     audio_tx: Option<Sender<Cmd>>,
     stream_rate: u32,
+    stream_channels: usize,
     stream_bits: u32,
     stream_float: bool,
     device_name: String,
@@ -360,6 +381,7 @@ pub fn spawn(telemetry: SharedTelemetry, latest_load: Arc<AtomicU64>, on_route: 
                 stream: None,
                 audio_tx: None,
                 stream_rate: 0,
+                stream_channels: 2,
                 stream_bits: 32,
                 stream_float: true,
                 device_name: String::new(),
@@ -400,6 +422,9 @@ pub fn spawn(telemetry: SharedTelemetry, latest_load: Arc<AtomicU64>, on_route: 
                     fft_size: 4096,
                     eq: veliq_core::eq::EQ_FLAT,
                     crossfeed: 0,
+                    convolution: None,
+                    convolution_wet: 1.0,
+                    convolution_enabled: false,
                 },
                 source: None,
                 playing: None,
@@ -797,6 +822,33 @@ impl Control {
             EngineCmd::Visible { visible } => m.visible = *visible,
             EngineCmd::OutputAnalysis { enabled } => m.output_analysis = *enabled,
             EngineCmd::Crossfeed { level } => m.crossfeed = *level,
+            EngineCmd::Convolution { left, right, sample_rate, wet, enabled } => {
+                let source = match (left, right) {
+                    (Some(left), Some(right)) if !left.is_empty() && !right.is_empty() => Some(ImpulseSource { left: left.clone(), right: right.clone(), sample_rate: *sample_rate }),
+                    _ => None,
+                };
+                let prepared = if let Some(ir) = &source {
+                    match PreparedImpulse::new(&ir.left, &ir.right, ir.sample_rate, self.stream_rate.max(8_000)) {
+                        Ok(p) => Some(p),
+                        Err(e) => { platform::trace(format!("convolution rejected: {e}")); return; }
+                    }
+                } else { None };
+                m.convolution = source;
+                m.convolution_wet = wet.clamp(0.0, 1.0);
+                m.convolution_enabled = *enabled && m.convolution.is_some();
+                if let Some(tx) = &self.audio_tx {
+                    let _ = tx.send(Cmd::Convolution(prepared, m.convolution_wet, m.convolution_enabled));
+                }
+                return;
+            }
+            EngineCmd::ConvolutionWet { wet, enabled } => {
+                m.convolution_wet = wet.clamp(0.0, 1.0);
+                m.convolution_enabled = *enabled && m.convolution.is_some();
+                if let Some(tx) = &self.audio_tx {
+                    let _ = tx.send(Cmd::Engine(EngineCmd::ConvolutionWet { wet: m.convolution_wet, enabled: m.convolution_enabled }));
+                }
+                return;
+            }
             EngineCmd::Eq { bands, preamp_db } => {
                 let s = eq_settings(bands, *preamp_db);
                 m.eq = s;
@@ -1002,14 +1054,20 @@ impl Control {
 
     fn load(&mut self, track: Arc<Track>, crossfade_ms: u32, generation: u64, track_id: u64, peak_now: bool) -> Result<LoadInfo, String> {
         self.clear_queued_state();
+        let channels = track.channel_count();
+        if !(1..=veliq_core::engine::ENGINE_CHANNELS).contains(&channels) {
+            return Err(format!("This file has {channels} channels. VELIQ supports up to 8 channels (7.1)."));
+        }
         let target = self.resolve().ok_or("no audio output device")?;
         let (rate, factor) = self.plan(&target, track.sample_rate);
-        let rebuild = self.stream.is_none() || self.engine_rate != rate || self.factor != factor;
+        let output_channels = stream_channels(&target, channels)?;
+        let rebuild = self.stream.is_none() || self.engine_rate != rate || self.factor != factor || self.stream_channels != output_channels;
         if rebuild {
             // A new stream rate (bit-perfect switching) can't overlap two tracks: plain transition.
             self.engine_rate = rate;
             self.factor = factor;
-            self.build_with_fallback(rate, factor)?;
+            self.stream_channels = output_channels;
+            self.build_with_fallback(rate, factor, output_channels)?;
         }
         let crossfade_ms = if rebuild { 0 } else { crossfade_ms };
         self.set_playing_track(track, crossfade_ms, Some(generation), peak_now)?;
@@ -1028,8 +1086,9 @@ impl Control {
         let Some(target) = self.resolve() else {
             return false;
         };
+        let Ok(channels) = stream_channels(&target, source.channel_count()) else { return false; };
         let (rate, factor) = self.plan(&target, source.sample_rate);
-        if rate != self.engine_rate || factor != self.factor {
+        if rate != self.engine_rate || factor != self.factor || channels != self.stream_channels {
             return false;
         }
         // Preloading runs ahead of time: measure its peak now so its normalize gain is ready.
@@ -1043,6 +1102,7 @@ impl Control {
 
     fn rebuild_keep_position(&mut self) -> Result<(), String> {
         self.clear_queued_state();
+        let target = self.resolve().ok_or("no audio output device")?;
         let (pos, was_playing) = self
             .telemetry
             .lock()
@@ -1057,17 +1117,18 @@ impl Control {
             };
             self.factor = 1;
             self.engine_rate = rate;
-            return self.build(rate);
+            self.stream_channels = stream_channels(&target, 2)?;
+            return self.build(rate, self.stream_channels);
         };
         let old_rate = self
             .playing
             .as_ref()
             .map_or(src.sample_rate, |p| p.sample_rate);
-        let target = self.resolve().ok_or("no audio output device")?;
         let (rate, factor) = self.plan(&target, src.sample_rate);
         self.engine_rate = rate;
         self.factor = factor;
-        self.build_with_fallback(rate, factor)?;
+        self.stream_channels = stream_channels(&target, src.channel_count())?;
+        self.build_with_fallback(rate, factor, self.stream_channels)?;
         self.set_playing_track(src, 0, None, false)?;
         let pos = (pos as f64 * self.stream_rate as f64 / old_rate as f64).round() as usize;
         self.send(Cmd::Engine(EngineCmd::Seek { sample: pos }));
@@ -1146,14 +1207,14 @@ impl Control {
     }
 
     /// Open at the upsampled rate; if the device will not start there, play at the file's own rate.
-    fn build_with_fallback(&mut self, rate: u32, factor: u32) -> Result<(), String> {
-        let first = match self.build(rate * factor) {
+    fn build_with_fallback(&mut self, rate: u32, factor: u32, channels: usize) -> Result<(), String> {
+        let first = match self.build(rate * factor, channels) {
             Err(e) if factor > 1 => {
                 platform::trace(format!(
                     "{e}; playing at {rate} Hz without upsampling instead"
                 ));
                 self.factor = 1;
-                self.build(rate)
+                self.build(rate, channels)
             }
             r => r,
         };
@@ -1167,7 +1228,7 @@ impl Control {
                 ));
                 self.unstartable = Some((self.device_name.clone(), Instant::now()));
                 self.factor = 1;
-                let r = self.build(rate);
+                let r = self.build(rate, channels);
                 if r.is_ok() {
                     self.error = Some(format!(
                         "macOS would not start “{}”; playing on “{}” and retrying",
@@ -1205,7 +1266,7 @@ impl Control {
         }
     }
 
-    fn build(&mut self, rate: u32) -> Result<(), String> {
+    fn build(&mut self, rate: u32, channels: usize) -> Result<(), String> {
         let target = self.resolve().ok_or("no audio output device")?;
         let name = target.name.clone();
         // Re-taking exclusive access makes CoreAudio reset the device (which kills the stream
@@ -1314,11 +1375,12 @@ impl Control {
         };
 
         let audio_tx = if cfg!(target_os = "macos") {
-            let (render, audio_tx) = self.make_renderer(rate as f64);
-            let started = platform::HalStream::start(
+            let (render, audio_tx) = self.make_renderer(rate as f64, channels);
+            let started = platform::HalStream::start_channels(
                 &self.device_name,
                 rate as f64,
                 self.buffer_frames,
+                channels as u16,
                 render,
             );
             let (hal, fixed, audio_tx) = match started {
@@ -1328,11 +1390,12 @@ impl Control {
                     platform::trace(format!("{e}; retrying without exclusive access"));
                     let _ = platform::set_exclusive(&self.device_name, false);
                     self.exclusive_held = false;
-                    let (render, audio_tx) = self.make_renderer(rate as f64);
-                    let (hal, fixed) = platform::HalStream::start(
+                    let (render, audio_tx) = self.make_renderer(rate as f64, channels);
+                    let (hal, fixed) = platform::HalStream::start_channels(
                         &self.device_name,
                         rate as f64,
                         self.buffer_frames,
+                        channels as u16,
                         render,
                     )
                     .map_err(|e2| {
@@ -1364,7 +1427,7 @@ impl Control {
         } else {
             let device = target.cpal.clone().ok_or("no audio output device")?;
             let fixed = cpal::StreamConfig {
-                channels: 2,
+                channels: channels as u16,
                 sample_rate: cpal::SampleRate(rate),
                 buffer_size: cpal::BufferSize::Fixed(self.buffer_frames),
             };
@@ -1418,6 +1481,8 @@ impl Control {
         e.set_tone(m.tone);
         e.set_eq(&m.eq);
         e.set_crossfeed(CrossfeedLevel::from_index(m.crossfeed));
+        let impulse = m.convolution.as_ref().and_then(|ir| PreparedImpulse::new(&ir.left, &ir.right, ir.sample_rate, rate.round() as u32).ok());
+        e.set_convolution(impulse, m.convolution_wet, m.convolution_enabled);
         e.set_gain_db(m.gain_db);
         e.set_raw_gain_db(m.raw_gain_db);
         e.set_ab(m.ab);
@@ -1426,8 +1491,8 @@ impl Control {
         e
     }
 
-    /// Render interleaved stereo in full 64-bit float at the stream rate.
-    fn make_renderer(&self, rate: f64) -> (Box<dyn FnMut(&mut [f64]) + Send>, Sender<Cmd>) {
+    /// Render interleaved discrete PCM channels in full 64-bit float at the stream rate.
+    fn make_renderer(&self, rate: f64, channels: usize) -> (Box<dyn FnMut(&mut [f64]) + Send>, Sender<Cmd>) {
         let mut engine = self.make_engine(rate);
         let mut analysis = self.mirror.output_analysis.then(|| OutputAnalysisTap::new(rate));
         let mut analysis_visible = self.mirror.visible;
@@ -1435,9 +1500,15 @@ impl Control {
         let (tx, rx) = mpsc::channel::<Cmd>();
         let mut sink = CallbackSink::new(self.telemetry.clone());
         let garbage = self.garbage_tx.clone();
+        // Final requantization to the hardware's integer word length (TPDF dither, only when the
+        // signal is no longer exactly representable at that depth). Float hardware and 32-bit
+        // integer hardware need none: their resolution is far below any analog noise floor.
+        let mut dither = self
+            .phys
+            .filter(|p| !p.float && (8..=24).contains(&p.bits))
+            .map(|p| Dither::new(p.bits));
         // Scratch blocks allocated up front: the callback itself never allocates.
-        let mut left = vec![0f64; BLOCK];
-        let mut right = vec![0f64; BLOCK];
+        let mut channel_bufs: Vec<Vec<f64>> = (0..channels).map(|_| vec![0f64; BLOCK]).collect();
         let render = move |out: &mut [f64]| {
             let t0 = Instant::now();
             while let Ok(cmd) = rx.try_recv() {
@@ -1478,22 +1549,28 @@ impl Control {
                     Cmd::Engine(c) => apply(&mut engine, c),
                     Cmd::Volume(db) => engine.set_volume_db(db),
                     Cmd::Eq(s) => engine.set_eq(&s),
+                    Cmd::Convolution(kernel, wet, enabled) => engine.set_convolution(kernel, wet, enabled),
                 }
             }
-            let frames_total = out.len() / 2;
-            for block in out.chunks_mut(BLOCK * 2) {
-                let frames = block.len() / 2;
-                engine.render_f64(&mut left[..frames], &mut right[..frames], &mut sink);
+            let frames_total = out.len() / channels;
+            for block in out.chunks_mut(BLOCK * channels) {
+                let frames = block.len() / channels;
+                for channel in &mut channel_bufs { channel[..frames].fill(0.0); }
+                engine.render_f64_channels(&mut channel_bufs, &mut sink);
                 if analysis_visible {
                     if let Some(tap) = &mut analysis {
-                        tap.push_f64(&left[..frames], &right[..frames], |frame| {
+                        tap.push_f64(&channel_bufs[0][..frames], &channel_bufs[1][..frames], |frame| {
                             sink.output_analysis(frame)
                         });
                     }
                 }
-                for (i, stereo) in block.chunks_exact_mut(2).enumerate() {
-                    stereo[0] = left[i];
-                    stereo[1] = right[i];
+                for (i, interleaved) in block.chunks_exact_mut(channels).enumerate() {
+                    for ch in 0..channels { interleaved[ch] = channel_bufs[ch][i]; }
+                }
+            }
+            if let Some(d) = dither.as_mut() {
+                if d.process(out) {
+                    sink.dithered(frames_total);
                 }
             }
             while let Some(t) = engine.take_retired() {
@@ -1512,7 +1589,7 @@ impl Control {
         device: &cpal::Device,
         config: &cpal::StreamConfig,
     ) -> Result<(cpal::Stream, Sender<Cmd>), String> {
-        let (mut render, tx) = self.make_renderer(config.sample_rate.0 as f64);
+        let (mut render, tx) = self.make_renderer(config.sample_rate.0 as f64, config.channels as usize);
         let err_tx = self.ctl_tx.clone();
         let gen = self.stream_gen;
         let mut buf64 = Vec::<f64>::new();
@@ -1567,6 +1644,7 @@ impl Control {
             exclusive_requested: self.exclusive_requested,
             exclusive_held: self.exclusive_held,
             stream_rate: self.stream_rate,
+            stream_channels: self.stream_channels,
             stream_bits: self.stream_bits,
             stream_float: self.stream_float,
             device_rate: platform::nominal_rate(&self.device_name).unwrap_or(0.0),
@@ -1621,7 +1699,8 @@ fn apply(engine: &mut Engine, c: EngineCmd) {
         } => engine.set_limiter(enabled, ceiling_dbtp),
         EngineCmd::Visible { visible } => engine.set_visuals_active(visible),
         EngineCmd::Crossfeed { level } => engine.set_crossfeed(CrossfeedLevel::from_index(level)),
-        EngineCmd::FftSize { .. } | EngineCmd::Eq { .. } | EngineCmd::OutputAnalysis { .. } => {}
+        EngineCmd::ConvolutionWet { wet, enabled } => engine.set_convolution_state(wet, enabled),
+        EngineCmd::FftSize { .. } | EngineCmd::Eq { .. } | EngineCmd::Convolution { .. } | EngineCmd::OutputAnalysis { .. } => {}
     }
 }
 
@@ -1660,7 +1739,7 @@ fn convert(t: &Track, rate: u32) -> Track {
         let handles: Vec<_> = t
             .channels()
             .into_iter()
-            .map(|ch| s.spawn(move || resample_f64(ch, t.sample_rate, rate)))
+            .map(|ch| s.spawn(move || resample_f64(&ch.to_vec(), t.sample_rate, rate)))
             .collect();
         handles
             .into_iter()
@@ -1674,4 +1753,25 @@ fn convert(t: &Track, rate: u32) -> Track {
 struct Target {
     name: String,
     cpal: Option<cpal::Device>,
+}
+
+/// Pick a device stream layout which preserves every source channel. Mono/stereo can use a
+/// device's larger discrete bus with the remaining channels silent; surround must match exactly.
+fn stream_channels(target: &Target, source_channels: usize) -> Result<usize, String> {
+    let wanted = source_channels.max(2);
+    if let Some(device) = &target.cpal {
+        let supported = device.supported_output_configs().map_err(|e| format!("could not inspect output channel layouts: {e}"))?
+            .map(|config| config.channels() as usize).filter(|&n| (2..=veliq_core::engine::ENGINE_CHANNELS).contains(&n)).collect::<Vec<_>>();
+        if source_channels > 2 {
+            return supported.into_iter().find(|&n| n == wanted).ok_or_else(|| format!("This track has {source_channels} channels, but “{}” has no matching multichannel output layout.", target.name));
+        }
+        if supported.contains(&2) { return Ok(2); }
+        return supported.into_iter().max().ok_or_else(|| format!("“{}” does not expose a supported PCM output layout.", target.name));
+    }
+    let available = platform::device_channels(&target.name);
+    if source_channels > 2 && available < wanted {
+        return Err(format!("This track has {source_channels} channels, but “{}” exposes only {available} output channels. Select a matching multichannel output.", target.name));
+    }
+    if available == 0 { return Err(format!("Could not determine output channel layout for “{}”.", target.name)); }
+    Ok(if source_channels > 2 { wanted } else if available >= 2 { 2 } else { available })
 }

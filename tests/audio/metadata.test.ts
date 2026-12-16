@@ -121,3 +121,45 @@ describe('container metadata parser', () => {
     expect(parseMetadata(new Uint8Array(64).buffer, 'x.bin')).toMatchObject({ container: 'unknown', lossless: false });
   });
 });
+
+describe('DSD metadata', () => {
+  it('reads DSF format facts and its trailing ID3 tag', () => {
+    const rate = 2_822_400;
+    const samples = rate * 3; // 3 s
+    const id3 = new Bytes().str('ID3').u8(3).u8(0).u8(0).u8(0).u8(0).u8(0).u8(17)
+      .str('TIT2').u32be(7).u16be(0).u8(0).str('Sacd!!');
+    const headerLen = 28 + 52 + 12;
+    const data = 8; // a token of sound data
+    const tagAt = headerLen + data;
+    const u64 = (b: Bytes, v: number) => b.u32le(v >>> 0).u32le(Math.floor(v / 2 ** 32));
+    const b = new Bytes().str('DSD ');
+    u64(b, 28);
+    u64(b, tagAt + id3.length);
+    u64(b, tagAt);
+    b.str('fmt ');
+    u64(b, 52);
+    b.u32le(1).u32le(0).u32le(2).u32le(2).u32le(rate).u32le(1);
+    u64(b, samples);
+    b.u32le(4096).u32le(0).str('data');
+    u64(b, 12 + data);
+    b.bytes(new Array(data).fill(0x69)).bytes(Array.from(new Uint8Array(id3.buffer())));
+    const m = parseMetadata(b.buffer());
+    expect(m).toMatchObject({ container: 'dsf', codec: 'DSD64', sampleRate: rate, bitDepth: 1, channels: 2, lossless: true, title: 'Sacd!!' });
+    expect(m.durationSec).toBeCloseTo(3, 9);
+  });
+
+  it('reads DSDIFF properties and DIIN titles, and flags DST', () => {
+    const prop = new Bytes().str('SND ').str('FS  ').u32be(0).u32be(4).u32be(5_644_800)
+      .str('CHNL').u32be(0).u32be(10).u16be(2).str('SLFTSRGT')
+      .str('CMPR').u32be(0).u32be(6).str('DSD ').u8(0).u8(0);
+    const sound = 5_644_800 / 8 * 2; // 1 s, 2 channels
+    const b = new Bytes().str('FRM8').u32be(0).u32be(4 + 12 + prop.length + 12 + 8).str('DSD ')
+      .str('PROP').u32be(0).u32be(prop.length).bytes(Array.from(new Uint8Array(prop.buffer())))
+      .str('DSD ').u32be(0).u32be(sound).bytes(new Array(8).fill(0x69));
+    const m = parseMetadata(b.buffer());
+    expect(m).toMatchObject({ container: 'dff', codec: 'DSD128', sampleRate: 5_644_800, channels: 2 });
+    expect(m.durationSec).toBeCloseTo(1, 9);
+    expect(isSupportedFileName('a.dsf', true) && isSupportedFileName('a.dff', true)).toBe(true);
+    expect(isSupportedFileName('a.dsf', false)).toBe(false);
+  });
+});

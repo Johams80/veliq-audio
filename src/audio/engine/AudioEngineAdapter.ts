@@ -1,9 +1,12 @@
+import type { LibraryFile } from '../../platform/nativeFile';
+import type { CueRegion } from '../io/cue';
 import type { OutputAnalysisFrame } from '../telemetry/outputAnalysis';
 import type { LoudnessReport, QuickScan } from '../dsp/loudness';
 import type { WaveformPeaks } from '../dsp/waveformPeaks';
 import type { TrackMetadata } from '../io/metadata';
 import type { EqBand } from '../dsp/parametricEq';
 import type { CrossfeedLevel } from '../dsp/crossfeed';
+import type { ImpulseResponse } from '../dsp/convolution';
 import type { AbMode, LatencyBreakdown } from './protocol';
 
 export interface LoadedTrackInfo {
@@ -87,13 +90,15 @@ export interface LoadOptions {
    * first fraction of a second is decoded and the scan follows as a `scan` event.
    */
   fullDecode?: boolean;
+  /** Play only this CUE sheet track of the file (sample-exact), with its own tags. */
+  region?: CueRegion;
 }
 
 export interface AudioEngineAdapter {
   readonly kind: 'web-audio' | 'tauri-native';
-  load(file: File, opts?: LoadOptions): Promise<LoadedTrackInfo>;
+  load(file: LibraryFile, opts?: LoadOptions): Promise<LoadedTrackInfo>;
   /** Pre-decode and queue the next track for sample-exact gapless playback; returns null when the stream must reopen. */
-  preloadNext?(file: File): Promise<LoadedTrackInfo | null>;
+  preloadNext?(file: LibraryFile, opts?: { region?: CueRegion }): Promise<LoadedTrackInfo | null>;
   /** Set the next track’s normalization gains and arm its handoff if required by the adapter. */
   setQueuedNormalizeGains?(gainDb: number, rawGainDb: number): void;
   /** Drop any pre-queued next track. */
@@ -117,6 +122,8 @@ export interface AudioEngineAdapter {
   setEq(bands: EqBand[], preampDb: number): void;
   /** Headphone crossfeed: 0 off, 1 light, 2 medium, 3 strong. */
   setCrossfeed(level: CrossfeedLevel): void;
+  /** FIR correction IR; null clears it. */
+  setConvolution(impulse: ImpulseResponse | null, wet: number, enabled: boolean): void;
   /** Processed-path gain for loudness normalization, dB. */
   setNormalizeGainDb(db: number): void;
   /** Original-path gain for level-matched A/B, dB. */

@@ -133,6 +133,9 @@ impl TruePeakLimiter {
         self.boxv[self.box_pos] = held;
         self.box_pos = (self.box_pos + 1) % cap;
         let smooth = (self.box_sum / cap as f64).min(1.0);
+        // Rounding in the running sum must not leave the gain a hair below unity forever
+        // (that would keep every later sample from being bit-exact).
+        let smooth = if smooth > 1.0 - 1e-6 { 1.0 } else { smooth };
 
         // Release with hold and program-dependent recovery.
         self.sustain +=
@@ -144,6 +147,10 @@ impl TruePeakLimiter {
             self.hold -= 1;
         } else {
             self.gain += (smooth - self.gain) * (self.release_coef / (1.0 + 2.0 * self.sustain));
+            // The release approaches unity asymptotically: land on it exactly.
+            if smooth == 1.0 && self.gain > 1.0 - 1e-6 {
+                self.gain = 1.0;
+            }
         }
 
         let g = self.gain;
@@ -161,6 +168,11 @@ impl TruePeakLimiter {
         } else {
             pos + 1
         };
+    }
+
+    /// True while the limiter applies no gain at all (its output is its delayed input, exactly).
+    pub fn is_unity(&self) -> bool {
+        self.gain == 1.0
     }
 
     pub fn reset(&mut self) {

@@ -23,6 +23,7 @@ const info = (over: Partial<NativeOutputInfo> = {}): NativeOutputInfo => ({
   exclusiveRequested: false,
   exclusiveHeld: false,
   streamRate: 44100,
+  streamChannels: 2,
   streamBits: 32,
   streamFloat: true,
   deviceRate: 44100,

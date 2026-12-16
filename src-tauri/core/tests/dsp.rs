@@ -239,3 +239,58 @@ fn parallel_true_peak_equals_the_serial_scan_exactly() {
         .collect();
     assert_eq!(measure_true_peak_f64(&x, 4), measure_true_peak_f64_serial(&x, 4));
 }
+
+/// The upsampling filter's high-end target: flat to within 0.001 dB up to 20 kHz (44.1 kHz
+/// material) and every image of the audio band below -150 dB.
+#[test]
+fn upsampling_filter_meets_the_high_end_spec() {
+    use veliq_core::resample::resample_f64;
+    use std::f64::consts::PI;
+    let fs = 44_100.0;
+    let n = 44_100;
+    let tone = |f: f64| -> Vec<f64> { (0..n).map(|i| 0.25 * (2.0 * PI * f * i as f64 / fs).sin()).collect() };
+    // Level at exactly `f` (Hann-windowed correlation over the middle half, away from the edges).
+    let amp = |sig: &[f64], f: f64, sr: f64| {
+        let (mut re, mut im, mut ws) = (0.0, 0.0, 0.0);
+        let a = sig.len() / 4;
+        let l = sig.len() / 2;
+        for i in 0..l {
+            let w = 0.5 - 0.5 * (2.0 * PI * i as f64 / l as f64).cos();
+            let t = (a + i) as f64;
+            re += sig[a + i] * w * (2.0 * PI * f * t / sr).cos();
+            im -= sig[a + i] * w * (2.0 * PI * f * t / sr).sin();
+            ws += w;
+        }
+        2.0 * (re * re + im * im).sqrt() / ws
+    };
+    for l in [2u32, 8] {
+        let sr = fs * l as f64;
+        for f in [1_000.0, 10_000.0, 20_000.0] {
+            let up = resample_f64(&tone(f), 44_100, 44_100 * l);
+            let lv = 20.0 * (amp(&up, f, sr) / 0.25).log10();
+            assert!(lv.abs() < 0.001, "x{l}: {f} Hz level {lv} dB");
+        }
+        // A 21 kHz tone images at 44.1 - 21 = 23.1 kHz (and 65.1 kHz ...).
+        let up = resample_f64(&tone(21_000.0), 44_100, 44_100 * l);
+        for image in [23_100.0, 65_100.0] {
+            if image < sr / 2.0 {
+                let lv = 20.0 * (amp(&up, image, sr) / 0.25).log10();
+                assert!(lv < -150.0, "x{l}: image at {image} Hz is {lv} dB");
+            }
+        }
+    }
+    // Arbitrary ratio (device cannot run the file's rate): 96 -> 44.1 kHz, a 30 kHz tone must
+    // not alias to 14.1 kHz, and 20 kHz stays flat.
+    let fs = 96_000.0;
+    let x: Vec<f64> = (0..96_000)
+        .map(|i| {
+            let t = i as f64 / fs;
+            0.25 * (2.0 * PI * 20_000.0 * t).sin() + 0.25 * (2.0 * PI * 30_000.0 * t).sin()
+        })
+        .collect();
+    let y = resample_f64(&x, 96_000, 44_100);
+    let flat = 20.0 * (amp(&y, 20_000.0, 44_100.0) / 0.25).log10();
+    assert!(flat.abs() < 0.001, "20 kHz after 96 -> 44.1 kHz: {flat} dB");
+    let alias = 20.0 * (amp(&y, 14_100.0, 44_100.0) / 0.25).log10();
+    assert!(alias < -150.0, "alias at {alias} dB");
+}

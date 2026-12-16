@@ -529,7 +529,7 @@ fn mono_streaming_track_feeds_both_sides() {
     let (t, mut w) = Track::streaming(1, 10, 10, SR as u32);
     let a: Vec<f64> = (0..10).map(|i| i as f64).collect();
     w.append(&[&a]);
-    assert_eq!(t.channel(1), &a[..]);
+    assert_eq!(t.channel(1).to_vec(), a);
     assert_eq!(t.channel_count(), 1);
 }
 
@@ -612,4 +612,127 @@ fn engine_plays_the_view_exactly_like_a_pre_converted_track_including_seeks() {
         assert_eq!(al[i].to_bits(), bl[i].to_bits(), "L {i}");
         assert_eq!(ar[i].to_bits(), br[i].to_bits(), "R {i}");
     }
+}
+
+// ---- bit-exactness accounting (drives the app's bit-perfect indicator) ----------------------
+
+#[derive(Default)]
+struct Fid {
+    exact: u64,
+    processed: u64,
+}
+
+impl Sink for Fid {
+    fn meter(&mut self, _f: &[f32; METER_STRIDE]) {}
+    fn latency(&mut self, _t: usize) {}
+    fn spectrum(&mut self, _c: &[f32]) {}
+    fn transport(&mut self, _p: usize, _pl: bool) {}
+    fn ended(&mut self) {}
+    fn fidelity(&mut self, exact: u32, processed: u32) {
+        self.exact += exact as u64;
+        self.processed += processed as u64;
+    }
+}
+
+fn run_fid(e: &mut Engine, blocks: usize) -> (Fid, Vec<f64>) {
+    let mut f = Fid::default();
+    let mut out = Vec::new();
+    let (mut bl, mut br) = ([0f64; B], [0f64; B]);
+    for _ in 0..blocks {
+        e.render_f64(&mut bl, &mut br, &mut f);
+        out.extend_from_slice(&bl);
+    }
+    (f, out)
+}
+
+#[test]
+fn fidelity_accounting_tracks_every_change_and_returns_to_exact() {
+    let x = noise(SR as usize * 4, 0.2, 31);
+    let mut e = Engine::new(cfg());
+    e.load(track(x.clone(), x.clone()));
+    e.snap();
+    e.play();
+    let (start, _) = run_fid(&mut e, 4); // de-click ramp in
+    assert!(start.processed > 0);
+    let (f, _) = run_fid(&mut e, 100);
+    assert_eq!((f.exact, f.processed), (100 * B as u64, 0), "unity settings are exact");
+
+    e.set_volume_db(-6.0);
+    let (f, _) = run_fid(&mut e, 50);
+    assert_eq!((f.exact, f.processed), (0, 50 * B as u64), "volume changes every sample");
+
+    // Back to 0 dB: the smoothed gain must land on exactly 1.0 again.
+    e.set_volume_db(0.0);
+    let _ = run_fid(&mut e, 200);
+    let (f, _) = run_fid(&mut e, 50);
+    assert_eq!((f.exact, f.processed), (50 * B as u64, 0), "exact again after a volume move");
+
+    e.set_tone(ToneSettings { bass_db: 2.0, treble_db: 0.0, balance: 0.0 });
+    let (f, _) = run_fid(&mut e, 50);
+    assert_eq!(f.exact, 0, "tone is processing");
+}
+
+#[test]
+fn limiter_settles_back_to_exact_unity_after_reducing() {
+    let n = SR as usize * 10;
+    let mut x = noise(n, 0.2, 41);
+    for v in &mut x[..SR as usize / 2] {
+        *v *= 5.0; // well over the ceiling for half a second
+    }
+    let mut e = Engine::new(cfg());
+    e.load(track(x.clone(), x.clone()));
+    e.snap();
+    e.play();
+    let total = n / B - 4;
+    let tail = (2.0 * SR) as usize / B;
+    let (head, _) = run_fid(&mut e, total - tail);
+    assert!(head.processed > SR as u64 / 4, "the limiter worked on the loud part");
+    let (f, out) = run_fid(&mut e, tail);
+    assert_eq!((f.exact, f.processed), (tail as u64 * B as u64, 0), "unity again, exactly");
+    // and the samples really are the source's, delayed by the limiter's look-ahead
+    let lat = e.latency_samples();
+    let first = (total - tail) * B;
+    for (i, &y) in out.iter().enumerate() {
+        assert_eq!(y, x[first + i - lat] as f64, "sample {}", first + i);
+    }
+}
+
+// ---- compact storage (f32 where exact) ------------------------------------------------------
+
+#[test]
+fn compact_storage_is_exact_and_halves_memory() {
+    use veliq_core::pcm::{Pcm, Storage};
+    // 24-bit sample values: every one fits a 32-bit float exactly
+    let x: Vec<f64> = (0..10_000usize)
+        .map(|i| ((i * 7919) % 16_777_216) as f64 / 8_388_608.0 - 1.0)
+        .collect();
+    let a = Track::compact(vec![x.clone(), x.clone()], 96_000, Storage::F32);
+    let b = Track::new(vec![x.clone(), x.clone()], 96_000);
+    assert_eq!(a.storage(), Storage::F32);
+    assert_eq!(b.storage(), Storage::F64);
+    assert_eq!(a.memory_bytes() * 2, b.memory_bytes());
+    assert!(matches!(a.channel(0), Pcm::F32(_)));
+    for (i, v) in x.iter().enumerate() {
+        assert_eq!(a.sample_at(0, i).to_bits(), v.to_bits(), "sample {i}");
+    }
+    assert_eq!(a.quick_scan().true_peak_dbtp, b.quick_scan().true_peak_dbtp);
+    assert_eq!(a.true_peak(), b.true_peak());
+    assert_eq!(a.waveform(64), b.waveform(64));
+    // an upsampled view reads a compact track exactly like a 64-bit one
+    let ua = Track::upsampled(Arc::new(a), 2);
+    let ub = Track::upsampled(Arc::new(b), 2);
+    for i in 0..4_000 {
+        assert_eq!(ua.sample_at(1, i).to_bits(), ub.sample_at(1, i).to_bits(), "upsampled {i}");
+    }
+}
+
+#[test]
+fn streaming_f32_track_stores_decoded_blocks_exactly() {
+    use veliq_core::pcm::Storage;
+    let (t, mut w) = Track::streaming_as(Storage::F32, 2, 100, 100, 44_100);
+    let a: Vec<f64> = (0..50).map(|i| (i as f64 - 25.0) / 32_768.0).collect();
+    assert_eq!(w.append(&[&a, &a]), 50);
+    let _ = w.finish();
+    assert_eq!(t.channel(1).to_vec(), a);
+    assert!(t.is_complete());
 }

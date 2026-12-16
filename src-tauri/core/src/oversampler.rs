@@ -3,6 +3,7 @@
 //! `push(x)` returns the max |value| of the sample `group_delay` samples ago
 //! and the interpolated points between it and its predecessor.
 
+use crate::pcm::Sample;
 pub struct TruePeakDetector {
     pub factor: usize,
     pub taps_per_phase: usize,
@@ -109,15 +110,15 @@ pub fn measure_true_peak(samples: &[f32], factor: usize) -> f64 {
 /// True peak of `samples[start..end]` (linear), with the detector history warmed from the
 /// samples just before `start`, so the result equals the serial scan over that range exactly.
 /// `flush` appends the zero tail that drains the last interpolated points (only at the very end).
-fn true_peak_range(samples: &[f64], factor: usize, start: usize, end: usize, flush: bool) -> f64 {
+fn true_peak_range<T: Sample>(samples: &[T], factor: usize, start: usize, end: usize, flush: bool) -> f64 {
     let mut det = TruePeakDetector::new(factor);
     let taps = det.taps_per_phase;
     for &v in &samples[start.saturating_sub(taps)..start] {
-        det.push(v); // warm-up: these outputs belong to the previous range
+        det.push(v.to_f64()); // warm-up: these outputs belong to the previous range
     }
     let mut peak = 0.0f64;
     for &v in &samples[start..end] {
-        let p = det.push(v);
+        let p = det.push(v.to_f64());
         if p > peak {
             peak = p;
         }
@@ -135,7 +136,7 @@ fn true_peak_range(samples: &[f64], factor: usize, start: usize, end: usize, flu
 
 /// Offline true peak of a 64-bit float buffer (linear).
 /// Long buffers are split across CPU cores; the answer is identical to a single-threaded scan.
-pub fn measure_true_peak_f64(samples: &[f64], factor: usize) -> f64 {
+pub fn measure_true_peak_f64<T: Sample>(samples: &[T], factor: usize) -> f64 {
     const MIN_SEGMENT: usize = 1 << 20;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
     let segments = (samples.len() / MIN_SEGMENT).clamp(1, threads);
@@ -156,7 +157,7 @@ pub fn measure_true_peak_f64(samples: &[f64], factor: usize) -> f64 {
 }
 
 /// Reference single-threaded scan (kept for tests).
-pub fn measure_true_peak_f64_serial(samples: &[f64], factor: usize) -> f64 {
+pub fn measure_true_peak_f64_serial<T: Sample>(samples: &[T], factor: usize) -> f64 {
     true_peak_range(samples, factor, 0, samples.len(), true)
 }
 

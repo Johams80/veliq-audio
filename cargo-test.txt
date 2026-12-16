@@ -1,0 +1,82 @@
+
+running 6 tests
+test dither::tests::deeper_sources_are_dithered_down ... ok
+test dither::tests::far_below_one_lsb_becomes_digital_silence ... ok
+test dither::tests::exact_buffers_pass_through_untouched ... ok
+test convolution::tests::identity_impulse_is_delayed_by_one_hop ... ok
+test convolution::tests::partitions_and_stereo_channels_remain_independent ... ok
+test dither::tests::processed_buffers_land_on_the_grid_with_tpdf_statistics ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 4 tests
+test off_is_bit_exact ... ok
+test switching_levels_is_click_free_and_off_returns_to_bypass ... ok
+test centred_mono_keeps_its_level ... ok
+test hard_panned_bass_reaches_the_other_ear_treble_mostly_does_not ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 13 tests
+test output_analysis_merges_rendered_audio_without_losing_channel_power ... ok
+test fft_round_trip ... ok
+test tone_shelves_and_flat_bypass ... ok
+test tone_shelf_is_stable_at_16khz_and_controls_fade_to_unity ... ok
+test waveform_overview ... ok
+test true_peak_reads_inter_sample_overs ... ok
+test spectrum_is_calibrated_to_dbfs ... ok
+test clipped_runs_are_counted ... ok
+test streaming_upsampler_matches_the_offline_filter ... ok
+test resampler_keeps_tones_and_rejects_aliases ... ok
+test bs1770_sine_reference_levels ... ok
+test upsampling_filter_meets_the_high_end_spec ... ok
+test parallel_true_peak_equals_the_serial_scan_exactly ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+
+running 24 tests
+test gapless_advance_is_bit_exact_with_zero_dropout ... ok
+test mono_streaming_track_feeds_both_sides ... ok
+test a_track_longer_than_its_reservation_keeps_what_fits_and_reports_it ... ok
+test crossfade_when_paused_is_a_plain_start ... ok
+test matches_the_web_engine_sample_for_sample ... ok
+test loading_while_playing_ramps_out_then_swaps ... ok
+test source_direct_crossfade_keeps_unity_gain ... ok
+test seeking_past_the_decoded_part_plays_from_there_once_it_arrives ... ok
+test seek_during_swap_applies_to_the_new_track ... ok
+test render_f64_preserves_full_32bit_integer_precision_with_limiter_on ... ok
+test digital_mute_reaches_exact_silence_without_a_hardware_control ... ok
+test track_crossfade_is_equal_power_and_keeps_the_outgoing_gain ... ok
+test catching_up_with_the_decoder_holds_position_instead_of_ending ... ok
+test track_end_fades_out_and_reports_ended_once ... ok
+test limiter_latency_only_while_on_and_switch_is_reported ... ok
+test bit_exact_at_unity_settings_with_limiter_on ... ok
+test upsampled_view_of_a_decoding_track_only_exposes_finished_samples ... ok
+test spectrum_columns_flow_when_visuals_are_on_and_stop_when_off ... ok
+test fidelity_accounting_tracks_every_change_and_returns_to_exact ... ok
+test streaming_track_plays_bit_exact_while_it_is_still_being_decoded ... ok
+test engine_plays_the_view_exactly_like_a_pre_converted_track_including_seeks ... ok
+test hot_signal_never_exceeds_the_ceiling_and_bass_is_not_modulated ... ok
+test upsampled_view_is_bit_identical_to_the_offline_converter ... ok
+test limiter_settles_back_to_exact_unity_after_reducing ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+
+running 5 tests
+test bands_have_the_textbook_responses ... ok
+test flat_eq_is_skipped_and_bit_exact ... ok
+test changes_are_click_free_and_return_to_bypass ... ok
+test processing_matches_the_designed_gain ... ok
+test ten_bands_and_cuts_together_stay_stable ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -169,6 +169,14 @@ export function detectCapabilities(env: CapabilityEnv): Capability[] {
     detectedBy: 'AudioWorklet engine',
   });
   add({
+    id: 'dsp.convolution',
+    group: 'dsp',
+    label: 'FIR convolution correction',
+    status: env.hasAudioWorklet ? U.REALTIME_JS : U.UNSUPPORTED_ON_PLATFORM,
+    detail: 'Mono/stereo WAV impulses up to 16,384 samples, independently convolved L/R with uniform 128-sample FFT partitions. Processed path only; the fixed 128-sample hop is included in A/B latency compensation.',
+    detectedBy: 'AudioWorklet engine',
+  });
+  add({
     id: 'dsp.trackCrossfade',
     group: 'dsp',
     label: 'Gapless & track crossfade',
@@ -409,6 +417,14 @@ function detectNativeCapabilities(env: CapabilityEnv, n: NativeOutputInfo): Capa
     detectedBy: 'native engine',
   });
   add({
+    id: 'dsp.convolution',
+    group: 'dsp',
+    label: 'FIR convolution correction',
+    status: U.REALTIME_NATIVE,
+    detail: 'Mono/stereo WAV impulses up to 16,384 samples, independently convolved L/R with uniform 128-sample FFT partitions. Processed path only; the fixed 128-sample hop is included in A/B latency compensation.',
+    detectedBy: 'native engine',
+  });
+  add({
     id: 'dsp.trackCrossfade',
     group: 'dsp',
     label: 'Gapless & track crossfade',
@@ -446,7 +462,7 @@ function detectNativeCapabilities(env: CapabilityEnv, n: NativeOutputInfo): Capa
     label: 'Native-rate playback',
     status: n.converted ? U.BEST_EFFORT_BROWSER : mac ? U.NATIVE_EXCLUSIVE : U.REALTIME_NATIVE,
     detail: n.upsampled
-      ? `This ${rate(n.engineRate)} track is upsampled ${n.upsampleFactor}× in real time to ${rate(n.streamRate)}, the highest rate the device runs (Kaiser-windowed sinc, flat to 20 kHz, images below −90 dB); the hardware reports ${n.deviceRate ? rate(n.deviceRate) : 'that rate'}${n.deviceBits ? ` at ${n.deviceBits}-bit${n.deviceFloat ? ' float' : ''}` : ''}. Upsampling adds no detail beyond the file; it moves the reconstruction filtering into VELIQ, so the DAC’s own filter has less to do.`
+      ? `This ${rate(n.engineRate)} track is upsampled ${n.upsampleFactor}× in real time to ${rate(n.streamRate)}, the highest rate the device runs (linear-phase Kaiser-windowed sinc, 256 taps per phase: flat within ±0.00001 dB to 20 kHz, images and aliases below −160 dB); the hardware reports ${n.deviceRate ? rate(n.deviceRate) : 'that rate'}${n.deviceBits ? ` at ${n.deviceBits}-bit${n.deviceFloat ? ' float' : ''}` : ''}. Upsampling adds no detail beyond the file; it moves the reconstruction filtering into VELIQ, so the DAC’s own filter has less to do.`
       : n.converted
       ? `“${n.deviceName}” cannot run at ${rate(n.sourceRate)}, so this track was converted once to ${rate(n.streamRate)} with a band-limited (Kaiser-windowed sinc) resampler.`
       : mac
@@ -542,5 +558,30 @@ function detectNativeCapabilities(env: CapabilityEnv, n: NativeOutputInfo): Capa
       detectedBy: 'symphonia codec registry',
     });
   }
+  add({
+    id: 'codec.dsd',
+    group: 'codec',
+    label: 'DSD (DSF, DFF)',
+    status: U.REALTIME_NATIVE,
+    detail:
+      'DSD64–DSD512 converted to 176.4/192 kHz PCM while decoding: two linear-phase stages, flat within ±0.0001 dB to 30 kHz, at least 140 dB down from 50 kHz (DSD’s ultrasonic noise is removed). Not native DSD or DoP output; DST-compressed DFF is not supported.',
+    detectedBy: 'veliq_core::dsd',
+  });
+  add({
+    id: 'library.disk',
+    group: 'library',
+    label: 'Plays from disk',
+    status: U.REALTIME_NATIVE,
+    detail: 'The library keeps file paths: tracks are decoded straight from disk through a small streaming buffer, nothing is copied into VELIQ, and moved or deleted files are marked as missing.',
+    detectedBy: 'native file access',
+  });
+  add({
+    id: 'library.cue',
+    group: 'library',
+    label: 'CUE sheets',
+    status: U.REALTIME_NATIVE,
+    detail: 'Album images are split into their CUE tracks; each plays sample-exactly from its INDEX 01, and consecutive tracks join gaplessly.',
+    detectedBy: 'CUE parser + region decoding',
+  });
   return caps;
 }

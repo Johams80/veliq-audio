@@ -2,6 +2,7 @@
 //! sample/true peak, RMS, crest factor, and the fast pre-playback scan.
 
 use crate::oversampler::measure_true_peak_f64;
+use crate::pcm::Sample;
 use crate::units::{gain_to_db, power_to_db};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -75,7 +76,7 @@ fn channel_weight(i: usize, channels: usize) -> f64 {
 
 /// Keep only the longest window of weighted frame powers, plus one value per
 /// completed analysis block for gating and percentiles.
-fn block_powers(channels: &[&[f64]], fs: f64, include_range: bool) -> (Vec<f64>, Vec<f64>) {
+fn block_powers<T: Sample>(channels: &[&[T]], fs: f64, include_range: bool) -> (Vec<f64>, Vec<f64>) {
     let length = channels.first().map_or(0, |channel| channel.len());
     let integrated_frames = (0.4 * fs).round() as usize;
     if integrated_frames == 0 || length < integrated_frames {
@@ -97,7 +98,7 @@ fn block_powers(channels: &[&[f64]], fs: f64, include_range: bool) -> (Vec<f64>,
     let (mut short_sum, mut long_sum) = (0.0, 0.0);
     for index in 0..length {
         let power = channels.iter().zip(&mut filters).zip(&weights).map(|((channel, filter), weight)| {
-            let weighted = filter.tick(channel[index]);
+            let weighted = filter.tick(channel[index].to_f64());
             weight * weighted * weighted
         }).sum::<f64>();
         let slot = index % capacity;
@@ -144,6 +145,7 @@ fn gated_mean_power(powers: &[f64], relative_gate_lu: f64) -> f64 {
     }
 }
 
+#[allow(dead_code)]
 fn to_f64_channels(channels_in: &[&[f32]]) -> Vec<Vec<f64>> {
     channels_in
         .iter()
@@ -156,16 +158,14 @@ pub fn analyze_loudness(channels_in: &[&[f32]], fs: f64) -> LoudnessReport {
 }
 
 pub fn analyze_with_peak(channels_in: &[&[f32]], fs: f64, measured_peak: Option<f64>) -> LoudnessReport {
-    let owned = to_f64_channels(channels_in);
-    let refs: Vec<&[f64]> = owned.iter().map(Vec::as_slice).collect();
-    analyze_with_peak_f64(&refs, fs, measured_peak)
+    analyze_with_peak_f64(channels_in, fs, measured_peak)
 }
 
 pub fn analyze_loudness_f64(channels_in: &[&[f64]], fs: f64) -> LoudnessReport {
     analyze_with_peak_f64(channels_in, fs, None)
 }
 
-pub fn analyze_with_peak_f64(channels_in: &[&[f64]], fs: f64, measured_peak: Option<f64>) -> LoudnessReport {
+pub fn analyze_with_peak_f64<T: Sample>(channels_in: &[&[T]], fs: f64, measured_peak: Option<f64>) -> LoudnessReport {
     let channels = channels_in.len();
     let length = channels_in.first().map_or(0, |c| c.len());
     let (integrated, p3) = block_powers(channels_in, fs, true);
@@ -197,6 +197,7 @@ pub fn analyze_with_peak_f64(channels_in: &[&[f64]], fs: f64, measured_peak: Opt
     let (mut sample_peak, mut true_peak, mut sum_sq) = (0.0f64, 0.0f64, 0.0f64);
     for ch in channels_in {
         for &v in ch.iter() {
+            let v = v.to_f64();
             let a = v.abs();
             if a > sample_peak {
                 sample_peak = a;
@@ -204,7 +205,7 @@ pub fn analyze_with_peak_f64(channels_in: &[&[f64]], fs: f64, measured_peak: Opt
             sum_sq += v * v;
         }
         if measured_peak.is_none() {
-            true_peak = true_peak.max(measure_true_peak_f64(ch, 4));
+            true_peak = true_peak.max(measure_true_peak_f64::<T>(ch, 4));
         }
     }
     let rms_dbfs = power_to_db(sum_sq / (length * channels).max(1) as f64);
@@ -222,13 +223,11 @@ pub fn analyze_with_peak_f64(channels_in: &[&[f64]], fs: f64, measured_peak: Opt
 
 /// Fast pre-playback scan: integrated loudness, sample peak, hard-clip runs.
 pub fn quick_scan(channels_in: &[&[f32]], fs: f64) -> QuickScan {
-    let owned = to_f64_channels(channels_in);
-    let refs: Vec<&[f64]> = owned.iter().map(Vec::as_slice).collect();
-    quick_scan_f64(&refs, fs)
+    quick_scan_f64(channels_in, fs)
 }
 
 /// Fast pre-playback scan on 64-bit float PCM.
-pub fn quick_scan_f64(channels_in: &[&[f64]], fs: f64) -> QuickScan {
+pub fn quick_scan_f64<T: Sample>(channels_in: &[&[T]], fs: f64) -> QuickScan {
     let length = channels_in.first().map_or(0, |c| c.len());
     // Loudness blocks run on their own thread while the (internally parallel) true-peak scans run.
     let (gated, true_peak) = std::thread::scope(|s| {
@@ -236,7 +235,7 @@ pub fn quick_scan_f64(channels_in: &[&[f64]], fs: f64) -> QuickScan {
             let (integrated, _) = block_powers(channels_in, fs, false);
             gated_mean_power(&integrated, -10.0)
         });
-        let tp = channels_in.iter().map(|ch| measure_true_peak_f64(ch, 4)).fold(0.0f64, f64::max);
+        let tp = channels_in.iter().map(|ch| measure_true_peak_f64::<T>(ch, 4)).fold(0.0f64, f64::max);
         (loud.join().unwrap_or(0.0), tp)
     });
     let (mut peak, mut clipped, mut events) = (0.0f64, 0u64, 0u64);
@@ -244,7 +243,7 @@ pub fn quick_scan_f64(channels_in: &[&[f64]], fs: f64) -> QuickScan {
     for ch in channels_in {
         let mut run = 0u64;
         for &v in ch.iter() {
-            let a = v.abs();
+            let a = v.to_f64().abs();
             if a > peak {
                 peak = a;
             }
@@ -279,13 +278,11 @@ pub fn quick_scan_f64(channels_in: &[&[f64]], fs: f64) -> QuickScan {
 
 /// Min/max overview per channel in `buckets` columns: [min0, max0, min1, max1, ...].
 pub fn waveform_peaks(channels: &[&[f32]], buckets: usize) -> Vec<Vec<f32>> {
-    let owned = to_f64_channels(channels);
-    let refs: Vec<&[f64]> = owned.iter().map(Vec::as_slice).collect();
-    waveform_peaks_f64(&refs, buckets)
+    waveform_peaks_f64(channels, buckets)
 }
 
 /// Min/max overview per 64-bit float channel in `buckets` columns: [min0, max0, min1, max1, ...].
-pub fn waveform_peaks_f64(channels: &[&[f64]], buckets: usize) -> Vec<Vec<f32>> {
+pub fn waveform_peaks_f64<T: Sample>(channels: &[&[T]], buckets: usize) -> Vec<Vec<f32>> {
     channels
         .iter()
         .map(|ch| {
@@ -298,6 +295,7 @@ pub fn waveform_peaks_f64(channels: &[&[f64]], buckets: usize) -> Vec<Vec<f32>> 
                     .min(ch.len());
                 let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
                 for &v in &ch[s.min(ch.len())..e] {
+                    let v = v.to_f64();
                     lo = lo.min(v);
                     hi = hi.max(v);
                 }

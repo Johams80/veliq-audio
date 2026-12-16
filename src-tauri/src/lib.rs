@@ -7,8 +7,10 @@
 //!           `veliq://route`
 
 mod decode;
+mod library;
 mod output;
 mod platform;
+mod remote;
 mod telemetry;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,10 +20,10 @@ use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
-use veliq_core::loudness::{analyze_with_peak_f64, quick_scan_f64, waveform_peaks_f64};
 use veliq_core::Track;
 
 use output::{Ctl, EngineCmd, OutputInfo};
+use remote::{RemoteEq, RemoteServer, RemoteStatus};
 use telemetry::{Shared, SharedTelemetry};
 
 struct AnalysisJob {
@@ -67,6 +69,7 @@ struct AppState {
     analysis: Arc<AnalysisQueue>,
     latest_load: Arc<AtomicU64>,
     decode_slot: Arc<tauri::async_runtime::Mutex<()>>,
+    remote: RemoteServer,
 }
 
 impl AppState {
@@ -172,6 +175,10 @@ struct TelemetryEvent {
     latency_samples: Option<usize>,
     overruns: u32,
     worst_callback_ratio: f32,
+    /// Bit-exactness accounting since the last event (see telemetry::Shared).
+    exact_frames: u64,
+    processed_frames: u64,
+    dithered_frames: u64,
 }
 
 fn scan_out(scan: &veliq_core::loudness::QuickScan) -> ScanOut {
@@ -196,6 +203,68 @@ fn header<'a>(req: &'a tauri::ipc::Request<'_>, name: &str) -> Option<&'a str> {
     req.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
+/// Where a load request's audio comes from: a file on disk (`x-source: path`, the body is the
+/// UTF-8 path, so any file name works) or the file's bytes sent by the webview.
+enum TrackInput {
+    Path(std::path::PathBuf),
+    Bytes(Vec<u8>),
+}
+
+impl TrackInput {
+    fn from_request(req: &tauri::ipc::Request<'_>) -> Result<Self, String> {
+        let tauri::ipc::InvokeBody::Raw(body) = req.body() else {
+            return Err("expected the file (bytes or path) as a raw body".into());
+        };
+        if header(req, "x-source") == Some("path") {
+            let path = String::from_utf8(body.clone()).map_err(|_| "the file path is not valid UTF-8")?;
+            return Ok(TrackInput::Path(path.into()));
+        }
+        Ok(TrackInput::Bytes(body.clone()))
+    }
+
+    fn open(self, ext: Option<&str>) -> Result<decode::Decoder, String> {
+        match self {
+            TrackInput::Path(p) => decode::Decoder::open_path(&p, ext),
+            TrackInput::Bytes(b) => decode::Decoder::open(b, ext),
+        }
+    }
+}
+
+/// A CUE sheet region from the request: `x-region-start` / `x-region-end` in CUE frames (1/75 s).
+fn region(req: &tauri::ipc::Request<'_>) -> Option<(u64, Option<u64>)> {
+    let start = header(req, "x-region-start")?.parse().ok()?;
+    let end = header(req, "x-region-end").and_then(|s| s.parse().ok());
+    Some((start, end))
+}
+
+/// Decode everything that is left into a complete track, stored compactly. With a length from
+/// the header the samples go straight into their final storage (no 64-bit copy of the whole
+/// track ever exists); otherwise they are collected first and converted channel by channel.
+fn decode_whole(dec: &mut decode::Decoder) -> Result<Arc<Track>, String> {
+    let mut block = Vec::new();
+    if !dec.next_block(&mut block)? {
+        return Err("the file contains no decodable audio".into());
+    }
+    let Some(hint) = dec.frames_hint.map(|n| n as usize) else {
+        let d = decode::decode_rest(dec, block)?;
+        return Ok(Arc::new(Track::compact(d.channels, d.sample_rate, d.storage)));
+    };
+    let capacity = hint + hint / 50 + dec.sample_rate as usize * 10;
+    let (track, mut writer) = Track::streaming_as(dec.storage(), block.len(), capacity, hint, dec.sample_rate);
+    loop {
+        let views: Vec<&[f64]> = block.iter().map(Vec::as_slice).collect();
+        let offered = views.iter().map(|c| c.len()).min().unwrap_or(0);
+        if writer.append(&views) < offered {
+            break; // longer than its header says: keep what fits (as the progressive path does)
+        }
+        if !dec.next_block(&mut block)? {
+            break;
+        }
+    }
+    let _ = writer.finish();
+    Ok(track)
+}
+
 // Async so waiting on the output thread never blocks the window's main thread.
 #[tauri::command]
 async fn native_info(state: State<'_, AppState>) -> Result<OutputInfo, String> {
@@ -210,6 +279,26 @@ async fn native_info(state: State<'_, AppState>) -> Result<OutputInfo, String> {
 #[tauri::command]
 fn engine_cmd(cmd: EngineCmd, state: State<'_, AppState>) -> Result<(), String> {
     state.send(Ctl::Engine(cmd))
+}
+
+#[tauri::command]
+fn remote_start(app: AppHandle, state: State<'_, AppState>) -> Result<RemoteStatus, String> {
+    state.remote.start(app)
+}
+
+#[tauri::command]
+fn remote_status(state: State<'_, AppState>) -> RemoteStatus {
+    state.remote.status()
+}
+
+#[tauri::command]
+fn remote_stop(state: State<'_, AppState>) {
+    state.remote.stop();
+}
+
+#[tauri::command]
+fn remote_publish_eq(eq: RemoteEq, state: State<'_, AppState>) {
+    state.remote.publish_eq(eq);
 }
 
 /// The output device's hardware volume, in dB; `null` mutes.
@@ -259,10 +348,7 @@ async fn load_track(
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<LoadReply, String> {
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
-        return Err("load_track expects the file bytes as a raw body".into());
-    };
-    let bytes = bytes.clone();
+    let input = TrackInput::from_request(&request)?;
     let track_id: u64 = header(&request, "x-track-id")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -284,6 +370,7 @@ async fn load_track(
         .min(15_000);
     // The webview asks for the whole file first when the normalize gain must be exact from the first sample.
     let full_decode = header(&request, "x-full-decode") == Some("1");
+    let region = region(&request);
     let ctl = state.ctl.lock().map_err(|_| "engine unavailable")?.clone();
     let analysis = state.analysis.clone();
     let gen = analysis.next_gen();
@@ -292,7 +379,10 @@ async fn load_track(
         if generation != latest_load.load(Ordering::Acquire) {
             return Err("load superseded".into());
         }
-        let mut dec = decode::Decoder::open(bytes, ext.as_deref())?;
+        let mut dec = input.open(ext.as_deref())?;
+        if let Some((start, end)) = region {
+            dec.set_region(start, end);
+        }
         let fs = dec.sample_rate as f64;
         let load = |track: Arc<Track>| -> Result<OutputInfo, String> {
             let (tx, rx) = mpsc::channel();
@@ -317,24 +407,20 @@ async fn load_track(
         let Some(hint) = dec.frames_hint.map(|n| n as usize).filter(|_| !full_decode) else {
             // Whole file first: asked for, or the container does not announce its length.
             let _decode_slot = decode_slot;
-            let d = decode::decode_rest(&mut dec, Vec::new())?;
-            let frames = d.channels[0].len();
-            let source_channels = d.source_channels;
-            let (scan, waveform) = {
-                let views: Vec<&[f64]> = d.channels.iter().map(|c| c.as_slice()).collect();
-                (quick_scan_f64(&views, fs), waveform_peaks_f64(&views, buckets))
-            };
-            let track = Arc::new(Track::new(d.channels, d.sample_rate));
+            let track = decode_whole(&mut dec)?;
+            let frames = track.len();
+            let source_channels = dec.source_channels;
+            let (scan, waveform) = (track.quick_scan(), track.waveform(buckets));
             let output = load(track.clone())?;
             analysis.submit(AnalysisJob { gen, track_id, track, true_peak_dbtp: scan.true_peak_dbtp });
             return Ok(LoadReply {
                 track_id,
-                sample_rate: d.sample_rate,
+                sample_rate: dec.sample_rate,
                 channels: source_channels,
                 frames,
                 duration_sec: frames as f64 / fs,
-                bit_depth: d.bit_depth,
-                codec: d.codec,
+                bit_depth: dec.bit_depth,
+                codec: dec.codec.clone(),
                 scan: Some(scan_out(&scan)),
                 waveform,
                 waveform_buckets: buckets,
@@ -349,7 +435,7 @@ async fn load_track(
             return Err("the file contains no decodable audio".into());
         }
         let capacity = hint + hint / 50 + dec.sample_rate as usize * 10;
-        let (track, mut writer) = Track::streaming(block.len(), capacity, hint, dec.sample_rate);
+        let (track, mut writer) = Track::streaming_as(dec.storage(), block.len(), capacity, hint, dec.sample_rate);
         let push = |writer: &mut veliq_core::TrackWriter, block: &[Vec<f64>]| -> bool {
             let views: Vec<&[f64]> = block.iter().map(Vec::as_slice).collect();
             let offered = views.iter().map(|c| c.len()).min().unwrap_or(0);
@@ -402,10 +488,7 @@ async fn load_track(
                     return;
                 }
                 let frames = track.len();
-                let (scan, waveform) = {
-                    let views = track.channels();
-                    (quick_scan_f64(&views, fs), waveform_peaks_f64(&views, buckets))
-                };
+                let (scan, waveform) = (track.quick_scan(), track.waveform(buckets));
                 let _ = app_bg.emit(
                     "veliq://decoded",
                     DecodedEvent {
@@ -448,10 +531,7 @@ async fn preload_track(
     state: State<'_, AppState>,
     request: tauri::ipc::Request<'_>,
 ) -> Result<PreloadReply, String> {
-    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
-        return Err("preload_track expects the file bytes as a raw body".into());
-    };
-    let bytes = bytes.clone();
+    let input = TrackInput::from_request(&request)?;
     let track_id: u64 = header(&request, "x-track-id")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -463,6 +543,7 @@ async fn preload_track(
     let from_track_id = header(&request, "x-from-track-id")
         .and_then(|s| s.parse().ok())
         .ok_or("missing current track ID")?;
+    let region = region(&request);
     let ctl = state.ctl.lock().map_err(|_| "engine unavailable")?.clone();
     let analysis = state.analysis.clone();
     let latest_load = state.latest_load.clone();
@@ -476,16 +557,16 @@ async fn preload_track(
         if generation != latest_load.load(Ordering::Acquire) {
             return Ok(PreloadReply { queued: false, track: None });
         }
-        let d = decode::decode(bytes, ext.as_deref())?;
-        let fs = d.sample_rate as f64;
-        let frames = d.channels[0].len();
-        let (scan, waveform) = {
-            let views: Vec<&[f64]> = d.channels.iter().map(|c| c.as_slice()).collect();
-            (quick_scan_f64(&views, fs), waveform_peaks_f64(&views, buckets))
-        };
-        let source_channels = d.source_channels;
-        let sample_rate = d.sample_rate;
-        let track = Arc::new(Track::new(d.channels, d.sample_rate));
+        let mut dec = input.open(ext.as_deref())?;
+        if let Some((start, end)) = region {
+            dec.set_region(start, end);
+        }
+        let track = decode_whole(&mut dec)?;
+        let fs = dec.sample_rate as f64;
+        let frames = track.len();
+        let (scan, waveform) = (track.quick_scan(), track.waveform(buckets));
+        let source_channels = dec.source_channels;
+        let sample_rate = dec.sample_rate;
         let (tx, rx) = mpsc::channel();
         ctl.send(Ctl::PrepareNext {
             generation,
@@ -517,8 +598,8 @@ async fn preload_track(
                 channels: source_channels,
                 frames,
                 duration_sec: frames as f64 / fs,
-                bit_depth: d.bit_depth,
-                codec: d.codec,
+                bit_depth: dec.bit_depth,
+                codec: dec.codec.clone(),
                 scan: Some(scan_out(&scan)),
                 waveform,
                 waveform_buckets: buckets,
@@ -552,8 +633,7 @@ fn start_analysis_worker(app: AppHandle, queue: Arc<AnalysisQueue>) {
             if queue.latest_gen.load(Ordering::Acquire) != job.gen {
                 continue;
             }
-            let views = job.track.channels();
-            let r = analyze_with_peak_f64(&views, job.track.sample_rate as f64, Some(job.true_peak_dbtp));
+            let r = job.track.analyze(Some(job.true_peak_dbtp));
             if queue.latest_gen.load(Ordering::Acquire) != job.gen {
                 continue;
             }
@@ -626,6 +706,9 @@ fn start_telemetry(app: AppHandle, shared: SharedTelemetry, ctl: Sender<Ctl>) {
                     latency_samples: t.latency,
                     overruns: t.overruns,
                     worst_callback_ratio: t.worst_callback_ratio,
+                    exact_frames: t.exact_frames,
+                    processed_frames: t.processed_frames,
+                    dithered_frames: t.dithered_frames,
                 };
                 if app.emit("veliq://telemetry", ev).is_err() {
                     break;
@@ -638,6 +721,7 @@ fn start_telemetry(app: AppHandle, shared: SharedTelemetry, ctl: Sender<Ctl>) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let shared: SharedTelemetry = Arc::new(Mutex::new(Shared::default()));
             let handle = app.handle().clone();
@@ -664,17 +748,26 @@ pub fn run() {
                 analysis,
                 latest_load,
                 decode_slot: Arc::new(tauri::async_runtime::Mutex::new(())),
+                remote: RemoteServer::default(),
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             native_info,
             engine_cmd,
+            remote_start,
+            remote_status,
+            remote_stop,
+            remote_publish_eq,
             set_output,
             set_hw_volume,
             begin_load,
             load_track,
-            preload_track
+            preload_track,
+            library::pick_library,
+            library::scan_paths,
+            library::stat_paths,
+            library::read_range
         ])
         .build(tauri::generate_context!())
         .expect("error while building VELIQ")
@@ -682,6 +775,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 // Give exclusive access back to the system before quitting.
                 if let Some(state) = app.try_state::<AppState>() {
+                    state.remote.stop();
                     let (done, released) = mpsc::channel();
                     if state.send(Ctl::Shutdown(done)).is_ok() {
                         let _ = released.recv_timeout(Duration::from_secs(2));

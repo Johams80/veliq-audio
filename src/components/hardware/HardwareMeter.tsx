@@ -152,7 +152,7 @@ function drawBars(ctx: CanvasRenderingContext2D, w: number, h: number, m: Master
   }
   // scale
   ctx.fillStyle = c.muted;
-  ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   const sx = 4 + 2 * barW + 14;
@@ -177,7 +177,7 @@ function drawGr(ctx: CanvasRenderingContext2D, w: number, h: number, g: GainRedu
   ctx.fillStyle = c.text;
   ctx.fillRect(barX, y(Math.min(range, g.heldDb)) - 1, barW, 2);
   ctx.fillStyle = c.muted;
-  ctx.font = '9px ui-monospace, Menlo, monospace';
+  ctx.font = '11px ui-monospace, Menlo, monospace';
   ctx.textBaseline = 'middle';
   for (const t of spacedTicks([0, 1, 3, 6, 9, 12, 18, 24].filter((t) => t <= range), y)) ctx.fillText(t === 0 ? '0' : `-${t}`, barX + barW + 4, y(t));
 }

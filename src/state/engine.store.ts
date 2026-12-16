@@ -2,6 +2,8 @@ import { autoPreampDb, eqResponseDb, logFreqs, EQ_MAX_BANDS, type EqBand } from 
 import { EQ_PRESETS } from '../audio/dsp/eqPresets';
 import { loudnessShelves } from '../audio/dsp/loudnessCompensation';
 import type { CrossfeedLevel } from '../audio/dsp/crossfeed';
+import type { ImpulseResponse } from '../audio/dsp/convolution';
+import { loadImpulseResponse, saveImpulseResponse } from './impulseStorage';
 import { create } from 'zustand';
 import { APP_CONFIG, type FftSize, type RouteProfileId } from '../config/app.config';
 import { detectCapabilities, probeCapabilityEnv, type Capability } from '../audio/capabilities';
@@ -13,7 +15,7 @@ import { listOutputs, nativeDevices, onDeviceChange, requestDeviceLabels, type O
 import { clamp } from '../audio/dsp/units';
 import { computeGainStaging, type NormalizeMode } from '../audio/engine/gainStaging';
 import { diagnostics } from '../audio/diagnostics/diagnostics';
-import { nativeOutput, onNativeOutput, type NativeOutputInfo } from '../platform/tauri';
+import { invoke, isTauri, listen, nativeOutput, onNativeOutput, type NativeOutputInfo } from '../platform/tauri';
 import { getLibraryIndex, useLibraryStore, type LibraryItem } from './library.store';
 import { loadPersisted, savePersisted } from './persist';
 
@@ -61,6 +63,7 @@ export interface EngineState {
   eq: { enabled: boolean; bands: UiEqBand[]; preampDb: number; autoPreamp: boolean; preset: string | null; presetName: string | null; selected: number | null };
   /** Headphone crossfeed level (remembered per device with the EQ). */
   crossfeed: CrossfeedLevel;
+  convolution: { impulse: ImpulseResponse | null; enabled: boolean; wet: number; name: string | null };
   /** Loudness compensation (ISO 226) following the volume knob; bassDb/trebleDb are what it applies now. */
   loudness: { enabled: boolean; refPhon: number; bassDb: number; trebleDb: number };
   userPresets: UserPreset[];
@@ -115,6 +118,7 @@ export interface EngineState {
   setTone(t: Partial<EngineState['tone']>): void;
   setEqEnabled(on: boolean): void;
   setCrossfeed(level: CrossfeedLevel): void;
+  setConvolution(impulse: ImpulseResponse | null, enabled: boolean, wet: number, name?: string | null): void;
   setLoudness(l: Partial<{ enabled: boolean; refPhon: number }>): void;
   saveUserPreset(name: string): void;
   deleteUserPreset(id: string): void;
@@ -129,6 +133,7 @@ export interface EngineState {
   selectEqBand(id: number | null): void;
   setEqPreamp(db: number): void;
   setEqAutoPreamp(on: boolean): void;
+  applyRemoteEq(payload: RemoteEqPayload): void;
   loadEqPreset(id: string): void;
   setNormalize(n: Partial<Pick<EngineState['normalize'], 'enabled' | 'mode' | 'targetLufs'>>): void;
   applyNormalize(): void;
@@ -138,6 +143,7 @@ export interface EngineState {
 export const NORMALIZE_LIMITS = { minLufs: -24, maxLufs: -8, maxBoostDb: 12, maxCutDb: -24 };
 // v2: default normalize target changed to −10 LUFS and ceilings became presets.
 export type UiEqBand = EqBand & { id: number };
+export interface RemoteEqPayload { enabled: boolean; bands: EqBand[]; preampDb: number; autoPreamp: boolean; presetName: string | null }
 /** EQ as saved (no UI ids). */
 export interface SavedEq {
   enabled: boolean;
@@ -179,7 +185,10 @@ function rememberPlaybackPeak(itemKey: string, factor: number, dbtp: number): vo
 
 const listening = loadPersisted('listening.v1', {
   crossfeed: 0 as CrossfeedLevel,
+  convolution: { enabled: false, wet: 1, name: null as string | null },
   loudness: { enabled: true, refPhon: 80 },
+  /** Set once the listener's own loudness choice has been saved (see the store's initial state). */
+  loudnessChoice: false,
   userPresets: [] as UserPreset[],
   perDevice: true,
   profiles: {} as Record<string, DeviceProfile>,
@@ -295,8 +304,8 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       clearTimeout(listeningTimer);
       listeningTimer = null;
     }
-    const { crossfeed, loudness, userPresets, perDevice, profiles } = get();
-    savePersisted('listening.v1', { crossfeed, loudness: { enabled: loudness.enabled, refPhon: loudness.refPhon }, userPresets, perDevice, profiles });
+    const { crossfeed, convolution, loudness, userPresets, perDevice, profiles } = get();
+    savePersisted('listening.v1', { crossfeed, convolution: { enabled: convolution.enabled, wet: convolution.wet, name: convolution.name }, loudness: { enabled: loudness.enabled, refPhon: loudness.refPhon }, loudnessChoice: true, userPresets, perDevice, profiles });
   };
   const persistListening = () => {
     if (listeningTimer !== null) clearTimeout(listeningTimer);
@@ -334,6 +343,7 @@ export const useEngineStore = create<EngineState>()((set, get) => {
     const ld = loudnessNow();
     const bands = [...(eq.enabled ? eq.bands.map(({ id: _id, ...b }) => b) : []), ...ld.bands];
     getEngine().setEq(bands, (eq.enabled ? effectivePreamp(eq) : 0) - ld.comp);
+    if (isTauri()) void invoke('remote_publish_eq', { eq: { enabled: eq.enabled, bands: eq.bands.map(({ id: _id, ...band }) => band), preampDb: eq.preampDb, autoPreamp: eq.autoPreamp, presetName: eq.presetName } }).catch(() => undefined);
     set({ loudness: { ...get().loudness, bassDb: ld.bassDb, trebleDb: ld.trebleDb } });
     applyVolume();
     get().applyNormalize();
@@ -459,8 +469,10 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       selected: null,
     },
     crossfeed: listening.crossfeed,
-    // Always start with the richer default, even if an older saved preference was off.
-    loudness: { enabled: true, refPhon: listening.loudness.refPhon, bassDb: 0, trebleDb: 0 },
+    convolution: { impulse: null, enabled: listening.convolution?.enabled ?? false, wet: listening.convolution?.wet ?? 1, name: listening.convolution?.name ?? null },
+    // Older builds saved "off" by default: those start with the richer default once; after
+    // that the listener's own choice (e.g. off in Bit-perfect mode) is kept across launches.
+    loudness: { enabled: listening.loudnessChoice ? listening.loudness.enabled !== false : true, refPhon: listening.loudness.refPhon, bassDb: 0, trebleDb: 0 },
     userPresets: listening.userPresets,
     perDevice: listening.perDevice,
     deviceKey: null,
@@ -493,7 +505,12 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       const fullDecode = get().normalize.enabled && !(hasCache && hasPlaybackPeak);
       try {
         const started = Date.now();
-        const track = await engine.load(item.file, crossfadeSec > 0 || fullDecode ? { ...(crossfadeSec > 0 ? { crossfadeSec } : {}), fullDecode } : undefined);
+        const track = await engine.load(
+          item.file,
+          crossfadeSec > 0 || fullDecode || item.cue
+            ? { ...(crossfadeSec > 0 ? { crossfadeSec } : {}), fullDecode, ...(item.cue ? { region: item.cue } : {}) }
+            : undefined,
+        );
         if (seq !== loadSeq) return;
         currentItemKey = item.key;
         noteLoadTime(Date.now() - started);
@@ -502,6 +519,8 @@ export const useEngineStore = create<EngineState>()((set, get) => {
         engine.setTone(tone.bassDb, tone.trebleDb, tone.balance);
         applyEq();
         engine.setCrossfeed(get().crossfeed);
+        const convolution = get().convolution;
+        engine.setConvolution(convolution.impulse, convolution.wet, convolution.enabled);
         engine.setLimiter(get().limiterEnabled, get().ceilingDbtp);
         const scan = track.scan;
         const cached = !scan && hasCache;
@@ -707,6 +726,12 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       set({ eq: { ...get().eq, autoPreamp: on } });
       applyEq();
     },
+    applyRemoteEq: (payload) => {
+      const bands = payload.bands.slice(0, EQ_MAX_BANDS).map((band) => clampBand({ ...band, id: nextBandId++ }));
+      set({ eq: { ...get().eq, enabled: payload.enabled, bands, preampDb: clamp(payload.preampDb, -24, 6), autoPreamp: payload.autoPreamp, preset: null, presetName: payload.presetName, selected: null } });
+      applyEq();
+      log('Parametric EQ updated from the paired remote.');
+    },
     loadEqPreset: (id) => {
       const p = EQ_PRESETS.find((x) => x.id === id);
       if (!p) return;
@@ -718,6 +743,14 @@ export const useEngineStore = create<EngineState>()((set, get) => {
       set({ crossfeed: level });
       rememberProfile();
       persistListening();
+    },
+    setConvolution: (impulse, enabled, wet, name = get().convolution.name) => {
+      const current = { impulse, enabled: enabled && impulse !== null, wet: clamp(wet, 0, 1), name: impulse ? name : null };
+      set({ convolution: current });
+      getEngine().setConvolution(current.impulse, current.wet, current.enabled);
+      void saveImpulseResponse(impulse);
+      persistListening();
+      log(impulse ? `${current.enabled ? 'Enabled' : 'Loaded'} convolution correction “${name ?? 'Impulse response'}”.` : 'Cleared convolution correction.');
     },
     setLoudness: (l) => {
       const cur = get().loudness;
@@ -836,6 +869,12 @@ export const useEngineStore = create<EngineState>()((set, get) => {
   };
 });
 
+void loadImpulseResponse().then((impulse) => {
+  if (!impulse) return;
+  const saved = useEngineStore.getState().convolution;
+  useEngineStore.getState().setConvolution(impulse, saved.enabled, saved.wet, saved.name);
+});
+
 /** Wire engine events into the store once. */
 /** When the knob was last moved in VELIQ (to tell our own hardware-volume echoes from volume keys). */
 let lastLocalVolumeAt = 0;
@@ -929,7 +968,7 @@ function startTransitionWatcher(): void {
     preloadInFlight = request;
     const startedAt = Date.now();
     void engine
-      .preloadNext(next.file)
+      .preloadNext(next.file, next.cue ? { region: next.cue } : undefined)
       .then((info) => {
         if (preloadInFlight !== request) return;
         preloadInFlight = null;
@@ -959,6 +998,10 @@ function startTransitionWatcher(): void {
 export function wireEngineEvents(): void {
   if (wired) return;
   wired = true;
+
+  if (isTauri()) {
+    void listen<RemoteEqPayload>('veliq://remote-eq', (payload) => useEngineStore.getState().applyRemoteEq(payload));
+  }
 
   // Native app: keep device/rate/exclusive facts, capabilities and the signal path current.
   onNativeOutput(() => {

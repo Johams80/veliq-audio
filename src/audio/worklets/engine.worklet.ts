@@ -105,6 +105,12 @@ class VeliqEngineProcessor extends AudioWorkletProcessor {
       case 'eq':
         core.setEq(cmd.bands, cmd.preampDb);
         break;
+      case 'convolution':
+        core.setConvolutionKernel(cmd.impulse);
+        break;
+      case 'convolutionState':
+        core.setConvolutionState(cmd.wet, cmd.enabled);
+        break;
       case 'tone':
         core.setTone({ bassDb: cmd.bassDb, trebleDb: cmd.trebleDb, balance: cmd.balance });
         break;

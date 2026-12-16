@@ -141,7 +141,7 @@ export function SpectrogramCanvas({ height }: { height?: number }) {
       const c = themeColors();
       ctx.fillStyle = c.elevated;
       ctx.fillRect(0, 0, AXIS_W, s.height);
-      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.font = '11.5px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
       const nyq = sr / 2;
@@ -192,7 +192,7 @@ export function SpectrogramLegend() {
       ctx.fillStyle = colors.muted;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.font = '10px ui-monospace, monospace';
+      ctx.font = '11.5px ui-monospace, monospace';
       for (let i = 0; i <= 4; i++) {
         const x = left + i * (right - left) / 4;
         ctx.fillRect(x, 10, 1, 3);

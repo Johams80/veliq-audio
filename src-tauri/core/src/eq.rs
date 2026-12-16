@@ -10,6 +10,8 @@ use crate::tone::Coeffs;
 
 /// Ten bands for the user plus two for loudness compensation.
 pub const MAX_BANDS: usize = 12;
+/// Maximum PCM channels supported by one EQ cascade (7.1).
+pub const MAX_CHANNELS: usize = 8;
 const FADE_SEC: f64 = 0.02;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,7 +147,7 @@ struct Cascade {
     c: [Coeffs; MAX_BANDS],
     n: usize,
     /// [band][channel] = (s1, s2)
-    st: [[(f64, f64); 2]; MAX_BANDS],
+    st: [[(f64, f64); MAX_CHANNELS]; MAX_BANDS],
     gain: f64,
 }
 
@@ -161,7 +163,7 @@ impl Cascade {
     const UNITY: Cascade = Cascade {
         c: [UNITY_C; MAX_BANDS],
         n: 0,
-        st: [[(0.0, 0.0); 2]; MAX_BANDS],
+        st: [[(0.0, 0.0); MAX_CHANNELS]; MAX_BANDS],
         gain: 1.0,
     };
 
@@ -176,18 +178,19 @@ impl Cascade {
     }
 
     #[inline]
-    fn process(&mut self, l: f64, r: f64) -> (f64, f64) {
-        let mut x = [l * self.gain, r * self.gain];
+    fn process(&mut self, frame: &mut [f64]) {
+        for value in frame.iter_mut() {
+            *value *= self.gain;
+        }
         for i in 0..self.n {
             let c = self.c[i];
-            for (ch, v) in x.iter_mut().enumerate() {
+            for (ch, v) in frame.iter_mut().enumerate() {
                 let (s1, s2) = self.st[i][ch];
                 let y = c.b0 * *v + s1;
                 self.st[i][ch] = (c.b1 * *v - c.a1 * y + s2, c.b2 * *v - c.a2 * y);
                 *v = y;
             }
         }
-        (x[0], x[1])
     }
 }
 
@@ -227,7 +230,7 @@ impl ParametricEq {
         let from = if self.fading { &self.b } else { &self.a };
         next.st = from.st;
         for i in next.n..MAX_BANDS {
-            next.st[i] = [(0.0, 0.0); 2];
+            next.st[i] = [(0.0, 0.0); MAX_CHANNELS];
         }
         if !self.active {
             self.a = Cascade::UNITY;
@@ -259,21 +262,28 @@ impl ParametricEq {
     }
 
     #[inline]
-    pub fn process_frame(&mut self, frame: &mut [f64; 2]) {
+    pub fn process_frame(&mut self, frame: &mut [f64]) {
         if !self.active {
             return;
         }
-        let (al, ar) = self.a.process(frame[0], frame[1]);
-        if !self.fading {
-            frame[0] = al;
-            frame[1] = ar;
+        if frame.len() > MAX_CHANNELS {
             return;
         }
-        let (bl, br) = self.b.process(frame[0], frame[1]);
+        let mut a = [0.0; MAX_CHANNELS];
+        a[..frame.len()].copy_from_slice(frame);
+        self.a.process(&mut a);
+        if !self.fading {
+            frame.copy_from_slice(&a[..frame.len()]);
+            return;
+        }
+        let mut b = [0.0; MAX_CHANNELS];
+        b[..frame.len()].copy_from_slice(frame);
+        self.b.process(&mut b);
         // Equal-gain crossfade (the two cascades are highly correlated).
         let t = self.t;
-        frame[0] = al + (bl - al) * t;
-        frame[1] = ar + (br - ar) * t;
+        for i in 0..frame.len() {
+            frame[i] = a[i] + (b[i] - a[i]) * t;
+        }
         self.t += self.step;
         if self.t >= 1.0 {
             self.a = self.b;

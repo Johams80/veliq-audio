@@ -43,6 +43,7 @@ export function SignalMap() {
       eq: st.eq,
       loudness: st.loudness,
       crossfeed: st.crossfeed,
+      convolution: st.convolution,
       volumeDb: st.volumeDb,
       limiterEnabled: st.limiterEnabled,
       ceilingDbtp: st.ceilingDbtp,
@@ -64,6 +65,7 @@ export function SignalMap() {
   const eqPre = s.eq.enabled ? effectivePreamp(s.eq) : 0;
   const ldOn = s.loudness.enabled && (s.loudness.bassDb > 0 || s.loudness.trebleDb > 0);
   const xf = s.crossfeed;
+  const convolutionOn = s.convolution.enabled && s.convolution.impulse !== null;
   const eqOn = eqBands.length > 0 || Math.abs(eqPre) > 1e-6 || ldOn || xf > 0;
   const eqPeak = eqOn ? Math.max(...eqResponseDb(eqBands, eqPre, logFreqs(120))) : 0;
 
@@ -124,6 +126,13 @@ export function SignalMap() {
         : [s.eq.enabled ? 'flat' : 'off', 'skipped'],
       state: eqOn ? 'active' : s.eq.enabled ? 'bypassed' : 'off',
       badge: eqOn ? (eqBands.length ? `${eqBands.length} bands` : 'on') : s.eq.enabled ? 'bypassed' : 'off',
+    },
+    {
+      key: 'convolution',
+      title: 'FIR convolution',
+      lines: convolutionOn ? [s.convolution.name ?? 'Impulse response loaded', `wet ${Math.round(s.convolution.wet * 100)}%`, 'mono/stereo · independent L/R'] : ['no active impulse response'],
+      state: convolutionOn ? 'active' : 'bypassed',
+      badge: convolutionOn ? 'on' : 'off',
     },
     {
       key: 'normalize',
@@ -293,6 +302,7 @@ export function SignalDetails() {
       tone: st.tone,
       eq: st.eq,
       crossfeed: st.crossfeed,
+      convolution: st.convolution,
       loudness: st.loudness,
       limiterEnabled: st.limiterEnabled,
       volumeDb: st.volumeDb,
@@ -306,12 +316,13 @@ export function SignalDetails() {
   const stages = [...(s.signalPath?.chain?.stages ?? [])];
   // The limiter's look-ahead is the only latency inside the engine; the chain total is exactly it.
   const limSamples = s.signalPath?.chain?.totalSamples ?? stages.find((x) => /limit/i.test(x.stage))?.samples ?? 0;
+  const convolutionOn = s.convolution.enabled && s.convolution.impulse !== null;
   const gain = s.normalize.enabled ? (s.normalize.gainDb ?? 0) : 0;
 
   // What changes the samples on the route you are hearing.
   const checks: { label: string; ok: boolean }[] = [];
   if (raw) {
-    checks.push({ label: 'Original route bypasses tone, EQ, crossfeed and peak protection', ok: true });
+    checks.push({ label: 'Original route bypasses tone, EQ, crossfeed, convolution and peak protection', ok: true });
     if (s.staging.levelMatch && Math.abs(s.staging.rawGainDb) > 0.005) checks.push({ label: `matched normalization gain ${db(s.staging.rawGainDb)}`, ok: false });
   } else {
     const toneOn = s.tone.bassDb !== 0 || s.tone.trebleDb !== 0 || s.tone.balance !== 0;
@@ -319,6 +330,7 @@ export function SignalDetails() {
     const eqActive = s.eq.enabled && (s.eq.bands.some(bandIsEffective) || Math.abs(effectivePreamp(s.eq)) > 1e-6);
     checks.push({ label: eqActive ? 'parametric EQ is shaping the sound' : 'EQ flat: skipped', ok: !eqActive });
     checks.push({ label: s.crossfeed > 0 ? 'crossfeed is mixing the channels' : 'crossfeed off: skipped', ok: s.crossfeed === 0 });
+    checks.push({ label: convolutionOn ? `FIR convolution active · ${s.convolution.name ?? 'IR'}` : 'FIR convolution bypassed', ok: !convolutionOn });
     if (s.loudness.enabled) checks.push({ label: s.loudness.bassDb > 0 || s.loudness.trebleDb > 0 ? 'loudness compensation shaping bass/treble for the volume' : 'loudness compensation idle at reference volume', ok: !(s.loudness.bassDb > 0 || s.loudness.trebleDb > 0) });
     checks.push({ label: Math.abs(gain) > 0.005 ? `normalize gain ${db(gain)}` : 'normalize at unity', ok: Math.abs(gain) <= 0.005 });
     checks.push({ label: s.limiterEnabled ? 'True-peak protection enabled. The GR meter shows actual reduction.' : 'True-peak protection off', ok: !s.limiterEnabled });

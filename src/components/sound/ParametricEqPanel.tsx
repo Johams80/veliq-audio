@@ -1,3 +1,4 @@
+import { LOCKED_HINT, useBitPerfectLocked } from '../../state/bitPerfect';
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from 'react';
 import { telemetryHub } from '../../audio/telemetry/telemetryHub';
 import { bandIsEffective, bandResponseDb, eqResponseDb, logFreqs, EQ_FREQ_MAX, EQ_FREQ_MIN, EQ_GAIN_RANGE, EQ_MAX_BANDS, type EqBandKind } from '../../audio/dsp/parametricEq';
@@ -22,6 +23,7 @@ const GRID = logFreqs(360);
 const fmtHz = (f: number) => (f >= 1000 ? `${+(f / 1000).toFixed(f >= 10000 ? 1 : 2)}k` : `${Math.round(f)}`);
 
 export function ParametricEqPanel() {
+  const locked = useBitPerfectLocked();
   const eq = useEngineStore((s) => s.eq);
   const native = useEngineStore((s) => s.native);
   const userPresets = useEngineStore((s) => s.userPresets);
@@ -32,6 +34,8 @@ export function ParametricEqPanel() {
   const [naming, setNaming] = useState<string | null>(null);
   const pre = effectivePreamp(eq);
   const active = eq.bands.filter(bandIsEffective).length;
+  const selectedBand = eq.bands.find((band) => band.id === eq.selected) ?? eq.bands[0];
+  const selectedIndex = selectedBand ? eq.bands.findIndex((band) => band.id === selectedBand.id) : -1;
 
   return (
     <section className="card peq">
@@ -63,28 +67,24 @@ export function ParametricEqPanel() {
         <button type="button" className="btn btn--small" onClick={() => addEqBand()} disabled={eq.bands.length >= EQ_MAX_BANDS}>
           + Band
         </button>
-        <OnOff label="EQ" value={eq.enabled} onChange={setEqEnabled} />
+        <span title={locked ? LOCKED_HINT : undefined}>
+          <OnOff label="EQ" value={eq.enabled} onChange={setEqEnabled} disabled={locked} />
+        </span>
       </header>
 
-      <div className="peq__presets" role="radiogroup" aria-label="EQ preset">
-        <span className="eyebrow">Preset</span>
-        {EQ_PRESETS.map((p) => (
-          <button key={p.id} type="button" role="radio" aria-checked={eq.preset === p.id} className={`peq__chip${eq.preset === p.id ? ' is-on' : ''}`} title={p.hint} onClick={() => loadEqPreset(p.id)}>
-            <span className="led" aria-hidden="true" />
-            {p.label}
-          </button>
-        ))}
-        {userPresets.map((p) => (
-          <span key={p.id} className={`peq__chip peq__chip--user${eq.preset === p.id ? ' is-on' : ''}`}>
-            <button type="button" role="radio" aria-checked={eq.preset === p.id} title="Your preset" onClick={() => loadUserPreset(p.id)}>
-              <span className="led" aria-hidden="true" />
-              {p.name}
-            </button>
-            <button type="button" className="peq__chip-x" aria-label={`Delete preset ${p.name}`} title="Delete preset" onClick={() => deleteUserPreset(p.id)}>
-              ×
-            </button>
-          </span>
-        ))}
+      <div className="peq__presets">
+        <label className="eyebrow" htmlFor="peq-preset">Preset</label>
+        <select id="peq-preset" className="peq__preset-select" value={eq.preset ?? ''} onChange={(e) => {
+          const id = e.target.value;
+          if (EQ_PRESETS.some((p) => p.id === id)) loadEqPreset(id);
+          else if (userPresets.some((p) => p.id === id)) loadUserPreset(id);
+        }}>
+          <option value="" disabled>Custom settings</option>
+          {eq.preset && !EQ_PRESETS.some((p) => p.id === eq.preset) && !userPresets.some((p) => p.id === eq.preset) && <option value={eq.preset}>{eq.presetName ?? 'Imported correction'}</option>}
+          <optgroup label="Built in">{EQ_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}</optgroup>
+          {userPresets.length > 0 && <optgroup label="Your presets">{userPresets.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</optgroup>}
+        </select>
+        {eq.preset?.startsWith('user:') && <button type="button" className="btn btn--small btn--ghost" onClick={() => deleteUserPreset(eq.preset!)} aria-label="Delete selected EQ preset" title="Delete selected preset">×</button>}
         {naming === null ? (
           <button type="button" className="peq__chip peq__chip--save" onClick={() => setNaming('')} disabled={eq.bands.length === 0} title="Save the current bands as your own preset">
             + Save preset
@@ -110,6 +110,21 @@ export function ParametricEqPanel() {
       </div>
 
       <EqGraph bands={eq.bands} preampDb={pre} enabled={eq.enabled} selected={eq.selected} onSelect={selectEqBand} onChange={updateEqBand} onAdd={addEqBand} />
+
+      <div className="peq__bandbar" aria-label="EQ bands">
+        <span className="eyebrow">Bands</span>
+        {eq.bands.map((band, i) => <button key={band.id} type="button" className={`peq__band-tab peq__dot--${i % 10}${selectedBand?.id === band.id ? ' is-selected' : ''}${band.enabled ? '' : ' is-disabled'}`} onClick={() => selectEqBand(band.id)} aria-pressed={selectedBand?.id === band.id} aria-label={`Select band ${i + 1}`} title={`Band ${i + 1} · ${fmtHz(band.freq)} Hz`}><span className="led" />{i + 1}</button>)}
+        {eq.bands.length === 0 && <span className="muted small">Add a band or choose a preset to begin.</span>}
+      </div>
+
+      {selectedBand && <div className="peq__selected">
+        <label className="toggle"><input type="checkbox" checked={selectedBand.enabled} onChange={(e) => updateEqBand(selectedBand.id, { enabled: e.target.checked })} /><span>Band {selectedIndex + 1}</span></label>
+        <label className="peq__field"><span>Filter</span><select value={selectedBand.kind} onChange={(e) => updateEqBand(selectedBand.id, { kind: e.target.value as EqBandKind, q: isCut(e.target.value as EqBandKind) ? 0.71 : selectedBand.q })}>{KINDS.map((kind) => <option key={kind.value} value={kind.value}>{kind.label}</option>)}</select></label>
+        <label className="peq__field"><span>Frequency</span><NumberField value={selectedBand.freq} step={1} min={EQ_FREQ_MIN} max={EQ_FREQ_MAX} digits={0} onCommit={(v) => updateEqBand(selectedBand.id, { freq: v })} label={`Band ${selectedIndex + 1} frequency`} /></label>
+        <label className="peq__field"><span>Gain</span><NumberField value={selectedBand.gainDb} step={0.1} min={-EQ_GAIN_RANGE} max={EQ_GAIN_RANGE} digits={1} disabled={isCut(selectedBand.kind)} onCommit={(v) => updateEqBand(selectedBand.id, { gainDb: v })} label={`Band ${selectedIndex + 1} gain`} /></label>
+        <label className="peq__field"><span>Q</span><NumberField value={selectedBand.q} step={0.05} min={0.1} max={24} digits={2} onCommit={(v) => updateEqBand(selectedBand.id, { q: v })} label={`Band ${selectedIndex + 1} Q`} /></label>
+        <button type="button" className="btn btn--small btn--ghost peq__del" onClick={() => removeEqBand(selectedBand.id)} aria-label={`Remove band ${selectedIndex + 1}`} title="Remove selected band">Remove</button>
+      </div>}
 
       <div className="peq__bottom">
         <div className="peq__bands">
@@ -269,6 +284,12 @@ function EqGraph({
     const r = bandResponseDb(selBand, GRID);
     return `M${fx(GRID[0])},${gy(0)}` + GRID.map((f, i) => `L${fx(f).toFixed(1)},${gy(r[i]).toFixed(1)}`).join('') + `L${fx(GRID[GRID.length - 1])},${gy(0)}Z`;
   }, [selBand, size]); // eslint-disable-line react-hooks/exhaustive-deps
+  const bandPaths = useMemo(() => bands.map((band, i) => {
+    if (!bandIsEffective(band) || band.id === selected) return null;
+    const response = bandResponseDb(band, GRID);
+    const d = GRID.map((f, j) => `${j ? 'L' : 'M'}${fx(f).toFixed(1)},${gy(response[j]).toFixed(1)}`).join('');
+    return <path key={band.id} d={d} className={`peq__band-curve peq__dot--${i % 10}`} />;
+  }), [bands, selected, size]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Live spectrum underlay (smoothed), drawn on a canvas behind the curve.
   useEffect(() => {
@@ -383,6 +404,7 @@ function EqGraph({
           </g>
         ))}
         {selPath && <path d={selPath} className="peq__band-fill" />}
+        {bandPaths}
         <path d={path} className="peq__curve" />
         {bands.map((b, i) => {
           const p = pointFor(b, i);

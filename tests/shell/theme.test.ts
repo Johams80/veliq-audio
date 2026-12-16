@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import {
   THEMES, THEME_GROUPS, contrastRatio, knobFinishForTheme, deriveTheme, sanitizeTokens, applyTheme,

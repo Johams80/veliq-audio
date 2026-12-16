@@ -1,0 +1,100 @@
+
+> veliq@0.1.0 test
+> vitest run
+
+
+[1m[30m[46m RUN [49m[39m[22m [36mv4.1.12 [39m[90m/Users/jb-pro/Downloads/veliq-audio[39m
+
+ [32m✓[39m tests/audio/libraryStorage.test.ts [2m([22m[2m2 tests[22m[2m)[22m[32m 18[2mms[22m[39m
+ [32m✓[39m tests/dsp/toneControl.test.ts [2m([22m[2m8 tests[22m[2m)[22m[32m 13[2mms[22m[39m
+ [32m✓[39m tests/dsp/parametricEq.test.ts [2m([22m[2m6 tests[22m[2m)[22m[32m 27[2mms[22m[39m
+ [31m❯[39m tests/shell/theme.test.ts [2m([22m[2m51 tests[22m[2m | [22m[31m1 failed[39m[2m)[22m[32m 12[2mms[22m[39m
+     [32m✓[39m obsidian is readable on its panels without runtime correction[32m 3[2mms[22m[39m
+     [32m✓[39m arctic is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m midnight is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m emerald is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m amber is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m rose is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m sakura is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m ocean is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m amethyst is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m copper is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m mono is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m neon is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m volt is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m sunset is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m ultraviolet is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m tropic is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m arcade is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m flamingo is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m aurora is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m inferno is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m plasma is readable on its panels without runtime correction[32m 0[2mms[22m[39m
+     [32m✓[39m obsidian keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m arctic keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m midnight keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m emerald keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m amber keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m rose keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m sakura keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m ocean keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m amethyst keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m copper keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m mono keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m neon keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m volt keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m sunset keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m ultraviolet keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m tropic keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m arcade keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m flamingo keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m aurora keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m inferno keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m plasma keeps near-neutral surfaces (accent carries identity)[32m 0[2mms[22m[39m
+     [32m✓[39m derives a complete variable set with readable text on accent[32m 2[2mms[22m[39m
+[31m     [31m×[31m applyTheme writes derived variables to the root[39m[32m 2[2mms[22m[39m
+     [32m✓[39m every preset belongs to a listed group and the vibrant group lists its themes in order[32m 0[2mms[22m[39m
+     [32m✓[39m a saved preset id always resolves to the current preset colours (stale tokens are ignored)[32m 0[2mms[22m[39m
+     [32m✓[39m custom tokens are kept but sanitised; garbage falls back to the default[32m 0[2mms[22m[39m
+     [32m✓[39m switching presets and picking accents keep id and colours consistent[32m 0[2mms[22m[39m
+     [32m✓[39m maps accent hues to fitting metals[32m 0[2mms[22m[39m
+     [32m✓[39m always resolves to a defined finish, for every preset and odd custom colours[32m 0[2mms[22m[39m
+     [32m✓[39m auto tracks theme changes; an explicit pick sticks[32m 0[2mms[22m[39m
+ [32m✓[39m tests/dsp/listening.test.ts [2m([22m[2m9 tests[22m[2m)[22m[32m 26[2mms[22m[39m
+ [32m✓[39m tests/audio/library.test.ts [2m([22m[2m5 tests[22m[2m)[22m[32m 16[2mms[22m[39m
+ [32m✓[39m tests/audio/outputAnalysis.test.ts [2m([22m[2m2 tests[22m[2m)[22m[32m 43[2mms[22m[39m
+ [32m✓[39m tests/dsp/fft.test.ts [2m([22m[2m3 tests[22m[2m)[22m[32m 13[2mms[22m[39m
+ [32m✓[39m tests/audio/convolution.test.ts [2m([22m[2m3 tests[22m[2m)[22m[32m 6[2mms[22m[39m
+ [32m✓[39m tests/audio/nativeAdapter.test.ts [2m([22m[2m14 tests[22m[2m)[22m[32m 269[2mms[22m[39m
+ [32m✓[39m tests/audio/metadata.test.ts [2m([22m[2m10 tests[22m[2m)[22m[32m 4[2mms[22m[39m
+ [32m✓[39m tests/audio/meterBallistics.test.ts [2m([22m[2m11 tests[22m[2m)[22m[32m 7[2mms[22m[39m
+ [32m✓[39m tests/audio/capabilities.test.ts [2m([22m[2m12 tests[22m[2m)[22m[32m 4[2mms[22m[39m
+ [32m✓[39m tests/audio/diagnostics.test.ts [2m([22m[2m2 tests[22m[2m)[22m[32m 4[2mms[22m[39m
+ [32m✓[39m tests/shell/screenMode.test.ts [2m([22m[2m10 tests[22m[2m)[22m[32m 5[2mms[22m[39m
+ [32m✓[39m tests/dsp/loudness.test.ts [2m([22m[2m5 tests[22m[2m)[22m[33m 325[2mms[22m[39m
+ [32m✓[39m tests/dsp/gainStaging.test.ts [2m([22m[2m23 tests[22m[2m)[22m[32m 3[2mms[22m[39m
+ [32m✓[39m tests/components/HardwareKnob.test.tsx [2m([22m[2m5 tests[22m[2m)[22m[32m 66[2mms[22m[39m
+ [32m✓[39m tests/audio/routing.test.ts [2m([22m[2m12 tests[22m[2m)[22m[32m 3[2mms[22m[39m
+ [32m✓[39m tests/audio/fidelity.test.ts [2m([22m[2m2 tests[22m[2m)[22m[32m 3[2mms[22m[39m
+ [32m✓[39m tests/audio/infrastructure.test.ts [2m([22m[2m6 tests[22m[2m)[22m[32m 2[2mms[22m[39m
+ [32m✓[39m tests/components/knobMath.test.ts [2m([22m[2m5 tests[22m[2m)[22m[32m 2[2mms[22m[39m
+ [32m✓[39m tests/audio/engineCore.test.ts [2m([22m[2m32 tests[22m[2m)[22m[33m 896[2mms[22m[39m
+     [33m[2m✓[22m[39m Processed output never exceeds the ceiling on inter-sample overs; Raw path does [33m 354[2mms[22m[39m
+ [31m❯[39m tests/shell/noSidebar.test.tsx [2m([22m[2m9 tests[22m[2m | [22m[31m1 failed[39m[2m)[22m[33m 671[2mms[22m[39m
+     [32m✓[39m desktop 1440×900: four top tabs, sub-tabs, no sidebar on every tab[32m 231[2mms[22m[39m
+     [32m✓[39m laptop 1280×800: four top tabs, sub-tabs, no sidebar on every tab[32m 150[2mms[22m[39m
+     [32m✓[39m tablet 768×1024: four top tabs, sub-tabs, no sidebar on every tab[32m 126[2mms[22m[39m
+     [32m✓[39m mobile 390×844: four top tabs, sub-tabs, no sidebar on every tab[32m 101[2mms[22m[39m
+     [32m✓[39m navigates Analyze graphs by keyboard and remembers the selected graph per section[32m 39[2mms[22m[39m
+     [32m✓[39m arrow keys move between top-level tabs[32m 9[2mms[22m[39m
+     [32m✓[39m starts in default mode with a locked stage that does not resize with the window[32m 3[2mms[22m[39m
+     [32m✓[39m screen mode store only ever holds default or fullscreen[32m 4[2mms[22m[39m
+[31m     [31m×[31m shows exclusive output as unsupported and never a WASM badge[39m[32m 7[2mms[22m[39m
+ [32m✓[39m tests/dsp/truePeakLimiter.test.ts [2m([22m[2m11 tests[22m[2m)[22m[33m 2884[2mms[22m[39m
+     [33m[2m✓[22m[39m holds the ceiling on hot band-limited noise (content to 20 kHz, +3…+10 dBTP input) [33m 1854[2mms[22m[39m
+
+[2m Test Files [22m [1m[31m2 failed[39m[22m[2m | [22m[1m[32m23 passed[39m[22m[90m (25)[39m
+[2m      Tests [22m [1m[31m2 failed[39m[22m[2m | [22m[1m[32m256 passed[39m[22m[90m (258)[39m
+[2m   Start at [22m 20:52:41
+[2m   Duration [22m 3.17s[2m (transform 1.57s, setup 253ms, import 1.73s, tests 5.32s, environment 453ms)[22m
+

@@ -22,10 +22,10 @@ Signal path: **source → sample-rate conversion when required or enabled → vo
 - Machined metal knobs in Brushed Silver, Champagne Gold or Titanium (Settings → Appearance)
 - Real PCM playback in an AudioWorklet engine (sample-accurate seek, A-B loop, click-free pause, seek, track ends and skips)
 - Latency-compensated A/B with optional matching of normalization gain. Original bypasses peak protection.
-- Sound processing suite: parametric EQ, AutoEq headphone correction, imported Equalizer APO style headphone/speaker/room correction filters, headphone crossfeed, tone and balance, loudness compensation, normalization, and true-peak protection. Convolution/FIR room correction is not supported yet.
+- Sound processing suite: parametric EQ, AutoEq headphone correction, imported Equalizer APO style headphone/speaker/room correction filters, mono/stereo WAV FIR convolution, headphone crossfeed, tone and balance, loudness compensation, normalization, and true-peak protection.
 - `<HardwareKnob />` and `<HardwareMeter />`: peak/RMS LED bars with peak-hold and clip LEDs, analog VU needle, limiter gain-reduction readout
 - **Analyze** tab: log-frequency spectrogram, waveform, signal path
-- Container metadata (WAV, AIFF, FLAC, MP3, Ogg, MP4/M4A), BS.1770-4 loudness, LRA, true peak and crest factor, computed in a worker
+- Container metadata (WAV, AIFF, FLAC, MP3, Ogg, MP4/M4A, DSF/DFF), CUE sheets (album images split into sample-exact, gapless tracks), BS.1770-4 loudness, LRA, true peak and crest factor, computed in a worker
 - Real-time health diagnostics (Settings → System): audio-thread load, overruns, stalls, dropouts, event timeline
 - Output device selection (`setSinkId`), output buffer request, route auto-switching profiles, and a truthful capability registry (`src/audio/capabilities.ts`)
 

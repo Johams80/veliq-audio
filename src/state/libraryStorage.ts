@@ -1,3 +1,4 @@
+import { reviveNativeFile } from '../platform/nativeFile';
 import type { LibraryItem } from './library.store';
 
 export interface LibraryArchive {
@@ -18,6 +19,36 @@ interface CatalogState {
 }
 
 const TRACKS = 'tracks';
+
+/**
+ * CUE sheet tracks of one image share its File. Only the first track of each image stores it;
+ * the others store `fileOf` (that track's id), so an album image is never saved once per track.
+ */
+type StoredItem = LibraryItem & { fileOf?: string };
+
+/** The image a CUE track belongs to (its key without "#track"), or null. */
+function imageOf(item: LibraryItem): string | null {
+  if (!item.cue) return null;
+  const i = item.key.lastIndexOf('#');
+  return i > 0 ? item.key.slice(0, i) : null;
+}
+
+function carriersOf(items: LibraryItem[]): Map<string, string> {
+  const carriers = new Map<string, string>();
+  for (const item of items) {
+    const image = imageOf(item);
+    if (image && !carriers.has(image)) carriers.set(image, item.id);
+  }
+  return carriers;
+}
+
+function storable(item: LibraryItem, carriers: Map<string, string>): StoredItem {
+  const image = imageOf(item);
+  const carrier = image ? carriers.get(image) : undefined;
+  if (!carrier || carrier === item.id) return item;
+  const { file: _file, ...rest } = item;
+  return { ...rest, fileOf: carrier } as StoredItem;
+}
 const CATALOG = 'catalog';
 const STATE_KEY = 'state';
 
@@ -55,7 +86,21 @@ export async function readLibrary(database: IDBDatabase): Promise<LibraryArchive
   const tracks = transaction.objectStore(TRACKS).getAll();
   const catalog = transaction.objectStore(CATALOG).get(STATE_KEY);
   await transactionDone(transaction);
-  const byId = new Map((tracks.result as LibraryItem[]).map((item) => [item.id, item]));
+  // Files on disk are saved as their plain fields; make them NativeFile objects again.
+  const stored = (tracks.result as StoredItem[]).map((item) => {
+    const disk = reviveNativeFile(item.file);
+    return disk ? { ...item, file: disk } : item;
+  });
+  const files = new Map(stored.filter((item) => item.file).map((item) => [item.id, item.file]));
+  const byId = new Map(
+    stored.flatMap((item): [string, LibraryItem][] => {
+      if (!item.fileOf) return [[item.id, item]];
+      const file = files.get(item.fileOf);
+      if (!file) return []; // its image is gone
+      const { fileOf: _fileOf, ...rest } = item;
+      return [[item.id, { ...rest, file }]];
+    }),
+  );
   const state = catalog.result as CatalogState | undefined;
   const items = (state?.order ?? [...byId.keys()]).flatMap((id) => {
     const item = byId.get(id);
@@ -114,19 +159,33 @@ export async function writeLibrary(database: IDBDatabase, previous: LibraryArchi
       const order = current?.order ?? [];
       const allowed = new Set(order);
       const tracks = transaction.objectStore(TRACKS);
+      const carriers = carriersOf(snapshot.items);
+      // Images with a changed, added or removed track: their tracks are re-stored so exactly one carries the file.
+      const touched = new Set<string>();
       for (const item of snapshot.items) {
         const previousItem = before.get(item.id);
+        const image = imageOf(item);
         if (!previousItem && !allowed.has(item.id)) {
-          tracks.put(item);
+          tracks.put(storable(item, carriers));
           allowed.add(item.id);
+          if (image) touched.add(image);
         } else if (previousItem && previousItem !== item && allowed.has(item.id)) {
-          tracks.put(item);
+          tracks.put(storable(item, carriers));
+          if (image) touched.add(image);
         }
         before.delete(item.id);
       }
-      for (const id of before.keys()) {
+      for (const [id, item] of before) {
         tracks.delete(id);
         allowed.delete(id);
+        const image = imageOf(item);
+        if (image) touched.add(image);
+      }
+      if (touched.size > 0) {
+        for (const item of snapshot.items) {
+          const image = imageOf(item);
+          if (image && touched.has(image) && allowed.has(item.id)) tracks.put(storable(item, carriers));
+        }
       }
 
       const selected = snapshot.currentId === previous.currentId ? current?.current : snapshot.currentId;

@@ -7,7 +7,7 @@ const f = (path: string, size = 100) => ({ file: new File([new Uint8Array(size)]
 beforeEach(() => useLibraryStore.setState({ items: [], queue: [], currentId: null, skipped: { count: 0, examples: [] } }));
 
 describe('folder import', () => {
-  it('keeps audio files, skips artwork/cue/dotfiles, and sorts naturally by path', () => {
+  it('keeps audio files, skips artwork/dotfiles (CUE sheets are read, not skipped), and sorts naturally by path', () => {
     const added = useLibraryStore.getState().addFiles([
       f('Album/10 Ten.flac'),
       f('Album/cover.jpg'),
@@ -20,7 +20,7 @@ describe('folder import', () => {
     expect(added.map((a) => a.path)).toEqual(['Album/1 One.flac', 'Album/2 Two.flac', 'Album/10 Ten.flac', 'Album/Disc 1/1 One.mp3']);
     expect(added[3].folder).toBe('Album/Disc 1');
     const { skipped, queue } = useLibraryStore.getState();
-    expect(skipped.count).toBe(2);
+    expect(skipped.count).toBe(1);
     expect(queue).toHaveLength(4);
   });
 

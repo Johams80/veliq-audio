@@ -1,11 +1,14 @@
+import { LOCKED_HINT, useBitPerfectLocked } from '../../state/bitPerfect';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AUTOEQ_RAW, parametricUrl, parseAutoEqIndex, parseParametricEq, type AutoEqEntry } from '../../audio/dsp/autoEq';
 import { CROSSFEED_LEVELS } from '../../audio/dsp/crossfeed';
+import { decodeImpulseWav, MAX_IMPULSE_FRAMES, type ImpulseResponse } from '../../audio/dsp/convolution';
 import { loadPersisted, savePersisted } from '../../state/persist';
 import { useEngineStore } from '../../state/engine.store';
 import { useUiStore } from '../../state/ui.store';
 import { OnOff } from '../controls/OnOff';
 import { PresetSelector } from '../hardware/PresetSelector';
+import { HardwareKnob } from '../hardware/HardwareKnob';
 
 const REF_OPTIONS = [
   { value: 75, label: '75 phon', hint: 'You usually listen fairly quietly' },
@@ -27,6 +30,7 @@ export function ListeningPanel() {
       </section>
       <div className="listening__col">
         <DeviceCorrection />
+        <ConvolutionCard />
         <CrossfeedCard />
       </div>
       <div className="listening__col">
@@ -34,6 +38,48 @@ export function ListeningPanel() {
         <ProfilesCard />
       </div>
     </div>
+  );
+}
+
+function ConvolutionCard() {
+  const locked = useBitPerfectLocked();
+  const convolution = useEngineStore((s) => s.convolution);
+  const setConvolution = useEngineStore((s) => s.setConvolution);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const importFile = async (file: File) => {
+    try {
+      const impulse: ImpulseResponse = decodeImpulseWav(await file.arrayBuffer());
+      const seconds = impulse.left.length / impulse.sampleRate;
+      const name = file.name.replace(/\.wav$/i, '');
+      setConvolution(impulse, true, convolution.wet, name);
+      setStatus(`${name} loaded · ${impulse.sampleRate.toLocaleString()} Hz · ${seconds.toFixed(2)} s · ${impulse.left.length.toLocaleString()} taps/channel.`);
+    } catch (e) {
+      setStatus(e instanceof Error ? e.message : String(e));
+    }
+  };
+  return (
+    <section className="card">
+      <header className="card__head">
+        <span className="eyebrow">FIR convolution</span>
+        <span className="spacer" />
+        {convolution.impulse && (
+          <span title={locked ? LOCKED_HINT : undefined}>
+            <OnOff label="Convolution correction" value={convolution.enabled} onChange={(on) => setConvolution(convolution.impulse, on, convolution.wet)} disabled={locked} />
+          </span>
+        )}
+      </header>
+      <p className="muted small">Load a measured mono or stereo WAV impulse response for room, speaker or headphone correction. Each channel is convolved independently; the 128-sample processing hop is compensated in A/B.</p>
+      <div className="listening__row">
+        <button type="button" className="btn btn--small" onClick={() => fileRef.current?.click()}>Import impulse WAV</button>
+        <input ref={fileRef} type="file" accept=".wav,audio/wav,audio/x-wav" hidden onChange={(e) => e.target.files?.[0] && void importFile(e.target.files[0])} />
+        {convolution.impulse && <button type="button" className="btn btn--small btn--ghost" onClick={() => { setConvolution(null, false, 1, null); setStatus('Impulse response cleared.'); }}>Clear</button>}
+        {convolution.impulse && <HardwareKnob label="Wet" value={convolution.wet * 100} min={0} max={100} defaultValue={100} step={1} size={66} onChange={(v) => setConvolution(convolution.impulse, convolution.enabled, v / 100)} format={(v) => `${Math.round(v)}%`} description="Blend between dry playback and the measured impulse response." />}
+      </div>
+      {convolution.name && <p className="mono small">{convolution.name}{convolution.enabled ? ' · active' : ' · bypassed'} · max {MAX_IMPULSE_FRAMES.toLocaleString()} samples</p>}
+      {status && <p className="muted small" role="status">{status}</p>}
+      <p className="muted small">WAV: PCM 16/24/32-bit or float 32-bit, mono/stereo, up to 16,384 samples. Convolution runs on the processed path and is saved locally.</p>
+    </section>
   );
 }
 
@@ -153,6 +199,7 @@ function DeviceCorrection() {
 }
 
 function CrossfeedCard() {
+  const locked = useBitPerfectLocked();
   const crossfeed = useEngineStore((s) => s.crossfeed);
   const setCrossfeed = useEngineStore((s) => s.setCrossfeed);
   return (
@@ -160,7 +207,9 @@ function CrossfeedCard() {
       <header className="card__head">
         <span className="eyebrow">Crossfeed</span>
       </header>
-      <PresetSelector label="Crossfeed" value={crossfeed} options={CROSSFEED_LEVELS} onChange={setCrossfeed} />
+      <span title={locked ? LOCKED_HINT : undefined}>
+        <PresetSelector label="Crossfeed" value={crossfeed} options={CROSSFEED_LEVELS} onChange={setCrossfeed} disabled={locked} />
+      </span>
       <p className="muted small">
         On headphones, sounds panned to one side reach only one ear, which speakers never do. Crossfeed lets each ear hear a little of the other channel, low-passed and slightly
         delayed, as from speakers (Bauer/bs2b design). Easier on long sessions with older stereo mixes. Off passes the signal untouched.
@@ -170,6 +219,7 @@ function CrossfeedCard() {
 }
 
 function LoudnessCard() {
+  const locked = useBitPerfectLocked();
   const loudness = useEngineStore((s) => s.loudness);
   const setLoudness = useEngineStore((s) => s.setLoudness);
   const volumeDb = useEngineStore((s) => s.volumeDb);
@@ -178,7 +228,9 @@ function LoudnessCard() {
       <header className="card__head">
         <span className="eyebrow">Loudness compensation</span>
         <span className="spacer" />
-        <OnOff label="Loudness compensation" value={loudness.enabled} onChange={(v) => setLoudness({ enabled: v })} />
+        <span title={locked ? LOCKED_HINT : undefined}>
+          <OnOff label="Loudness compensation" value={loudness.enabled} onChange={(v) => setLoudness({ enabled: v })} disabled={locked} />
+        </span>
       </header>
       <div className="listening__ref">
         <span className="muted small">0 dB on the knob ≈</span>

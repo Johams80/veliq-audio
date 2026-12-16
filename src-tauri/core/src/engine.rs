@@ -19,16 +19,20 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::crossfeed::{Crossfeed, CrossfeedLevel};
+use crate::convolution::{Convolver, PreparedImpulse, PARTITION as CONVOLUTION_PARTITION};
 use crate::delay::DelayLine;
 use crate::eq::{EqSettings, ParametricEq};
 use crate::limiter::{LimiterOptions, TruePeakLimiter};
 use crate::spectrum::SpectrumAnalyzer;
 use crate::tone::{ToneControl, ToneSettings, TONE_FLAT};
+use crate::pcm::{Pcm, Sample, Storage};
 use crate::units::db_to_gain;
 
 /// Meter frame written once per render call, same layout as the web engine:
 /// [peakL, peakR, meanSqL, meanSqR, absMeanL, absMeanR, limiterGain, frames].
 pub const METER_STRIDE: usize = 8;
+/// Maximum discrete PCM channels accepted by the real-time renderer (7.1).
+pub const ENGINE_CHANNELS: usize = 8;
 
 /// Decoded PCM in 64-bit float, one buffer per channel (mono is played on both sides).
 ///
@@ -38,6 +42,8 @@ pub const METER_STRIDE: usize = 8;
 /// them; the writer only touches reserved capacity beyond that mark (single writer).
 pub struct Track {
     bufs: Vec<PcmBuf>,
+    /// Sample type of `bufs` (see [`crate::pcm`]).
+    storage: Storage,
     /// Frames published to readers (Release by the writer, Acquire by readers).
     filled: AtomicUsize,
     complete: AtomicBool,
@@ -74,7 +80,14 @@ impl UpView {
 
     #[inline]
     fn sample(&self, c: usize, i: usize) -> f64 {
-        let x = self.src.channel(c);
+        match self.src.channel(c) {
+            Pcm::F32(x) => self.dot(x, i),
+            Pcm::F64(x) => self.dot(x, i),
+        }
+    }
+
+    #[inline]
+    fn dot<T: Sample>(&self, x: &[T], i: usize) -> f64 {
         let (n, p) = (i / self.l, i % self.l);
         let k2 = 2 * self.k;
         let h = &self.taps[p * k2..(p + 1) * k2];
@@ -82,13 +95,13 @@ impl UpView {
         if n + 1 >= self.k && n + self.k < x.len() {
             let win = &x[n + 1 - self.k..n + 1 + self.k];
             for (a, b) in win.iter().zip(h) {
-                acc += a * b;
+                acc += a.to_f64() * b;
             }
         } else {
             // Track edges: samples outside the track are zero, exactly as the offline padding.
             for (j, b) in h.iter().enumerate() {
                 let idx = (n + 1 + j) as isize - self.k as isize;
-                let a = if idx >= 0 && (idx as usize) < x.len() { x[idx as usize] } else { 0.0 };
+                let a = if idx >= 0 && (idx as usize) < x.len() { x[idx as usize].to_f64() } else { 0.0 };
                 acc += a * b;
             }
         }
@@ -96,8 +109,9 @@ impl UpView {
     }
 }
 
+/// One channel's sample buffer (f32 or f64, per the track's [`Storage`]); `cap` is in samples.
 struct PcmBuf {
-    ptr: *mut f64,
+    ptr: *mut u8,
     cap: usize,
 }
 
@@ -111,8 +125,35 @@ impl Track {
     pub fn new(channels: Vec<Vec<f64>>, sample_rate: u32) -> Self {
         let frames = channels.iter().map(Vec::len).min().unwrap_or(0);
         let bufs = channels.into_iter().map(PcmBuf::from_vec).collect();
+        Self::complete(bufs, Storage::F64, frames, sample_rate)
+    }
+
+    /// A complete track stored as 32-bit float (exact for sources that fit, see [`crate::pcm`]).
+    pub fn new_f32(channels: Vec<Vec<f32>>, sample_rate: u32) -> Self {
+        let frames = channels.iter().map(Vec::len).min().unwrap_or(0);
+        let bufs = channels.into_iter().map(PcmBuf::from_vec).collect();
+        Self::complete(bufs, Storage::F32, frames, sample_rate)
+    }
+
+    /// A complete track from 64-bit buffers, stored as `storage` (converted channel by channel,
+    /// so at most one extra channel exists at a time).
+    pub fn compact(channels: Vec<Vec<f64>>, sample_rate: u32, storage: Storage) -> Self {
+        match storage {
+            Storage::F64 => Self::new(channels, sample_rate),
+            Storage::F32 => Self::new_f32(
+                channels
+                    .into_iter()
+                    .map(|ch| ch.iter().map(|&v| v as f32).collect())
+                    .collect(),
+                sample_rate,
+            ),
+        }
+    }
+
+    fn complete(bufs: Vec<PcmBuf>, storage: Storage, frames: usize, sample_rate: u32) -> Self {
         Self {
             bufs,
+            storage,
             filled: AtomicUsize::new(frames),
             complete: AtomicBool::new(true),
             expected: AtomicUsize::new(frames),
@@ -131,6 +172,7 @@ impl Track {
         let sample_rate = source.sample_rate * l as u32;
         Track {
             bufs: Vec::new(),
+            storage: Storage::F64,
             filled: AtomicUsize::new(0),
             complete: AtomicBool::new(true),
             expected: AtomicUsize::new(0),
@@ -159,27 +201,95 @@ impl Track {
         (0..self.channel_count())
             .map(|c| match &self.up {
                 Some(u) => crate::oversampler::measure_true_peak_with(n, 4, &|i| u.sample(c, i)),
-                None => crate::oversampler::measure_true_peak_f64(self.channel(c), 4),
+                None => match self.channel(c) {
+                    Pcm::F32(x) => crate::oversampler::measure_true_peak_f64(x, 4),
+                    Pcm::F64(x) => crate::oversampler::measure_true_peak_f64(x, 4),
+                },
             })
             .fold(0.0, f64::max)
     }
 
+    /// A complete track from 32-bit float buffers (stored as they are: exact).
     pub fn from_f32(channels: Vec<Vec<f32>>, sample_rate: u32) -> Self {
-        Self::new(
-            channels
-                .into_iter()
-                .map(|ch| ch.into_iter().map(f64::from).collect())
-                .collect(),
-            sample_rate,
-        )
+        Self::new_f32(channels, sample_rate)
+    }
+
+    /// How the samples are stored.
+    pub fn storage(&self) -> Storage {
+        match &self.up {
+            Some(u) => u.src.storage(),
+            None => self.storage,
+        }
+    }
+
+    /// Bytes of sample memory this track holds (an upsampled view holds none of its own).
+    pub fn memory_bytes(&self) -> usize {
+        self.bufs.iter().map(|b| b.cap).sum::<usize>() * self.storage.bytes_per_sample()
+    }
+
+    /// Pre-playback scan (loudness, peaks, clipping) of everything published.
+    pub fn quick_scan(&self) -> crate::loudness::QuickScan {
+        let fs = self.sample_rate as f64;
+        match self.storage {
+            Storage::F32 => crate::loudness::quick_scan_f64(&self.views_f32(), fs),
+            Storage::F64 => crate::loudness::quick_scan_f64(&self.views_f64(), fs),
+        }
+    }
+
+    /// Min/max overview, as `loudness::waveform_peaks_f64`.
+    pub fn waveform(&self, buckets: usize) -> Vec<Vec<f32>> {
+        match self.storage {
+            Storage::F32 => crate::loudness::waveform_peaks_f64(&self.views_f32(), buckets),
+            Storage::F64 => crate::loudness::waveform_peaks_f64(&self.views_f64(), buckets),
+        }
+    }
+
+    /// Full loudness analysis, as `loudness::analyze_with_peak_f64`.
+    pub fn analyze(&self, measured_peak: Option<f64>) -> crate::loudness::LoudnessReport {
+        let fs = self.sample_rate as f64;
+        match self.storage {
+            Storage::F32 => crate::loudness::analyze_with_peak_f64(&self.views_f32(), fs, measured_peak),
+            Storage::F64 => crate::loudness::analyze_with_peak_f64(&self.views_f64(), fs, measured_peak),
+        }
+    }
+
+    fn views_f32(&self) -> Vec<&[f32]> {
+        self.channels()
+            .into_iter()
+            .filter_map(|c| match c {
+                Pcm::F32(x) => Some(x),
+                Pcm::F64(_) => None,
+            })
+            .collect()
+    }
+
+    fn views_f64(&self) -> Vec<&[f64]> {
+        self.channels()
+            .into_iter()
+            .filter_map(|c| match c {
+                Pcm::F64(x) => Some(x),
+                Pcm::F32(_) => None,
+            })
+            .collect()
     }
 
     /// A streaming track: `capacity` frames are reserved per channel up front (no zero fill, so
     /// the memory is only touched as it is decoded); `expected` is the header's frame count.
     pub fn streaming(channels: usize, capacity: usize, expected: usize, sample_rate: u32) -> (Arc<Track>, TrackWriter) {
-        let bufs = (0..channels.max(1)).map(|_| PcmBuf::from_vec(Vec::with_capacity(capacity))).collect();
+        Self::streaming_as(Storage::F64, channels, capacity, expected, sample_rate)
+    }
+
+    /// As [`Track::streaming`], stored as `storage`.
+    pub fn streaming_as(storage: Storage, channels: usize, capacity: usize, expected: usize, sample_rate: u32) -> (Arc<Track>, TrackWriter) {
+        let bufs = (0..channels.max(1))
+            .map(|_| match storage {
+                Storage::F32 => PcmBuf::from_vec(Vec::<f32>::with_capacity(capacity)),
+                Storage::F64 => PcmBuf::from_vec(Vec::<f64>::with_capacity(capacity)),
+            })
+            .collect();
         let track = Arc::new(Self {
             bufs,
+            storage,
             filled: AtomicUsize::new(0),
             complete: AtomicBool::new(false),
             expected: AtomicUsize::new(expected),
@@ -233,17 +343,23 @@ impl Track {
     }
 
     /// The published frames of channel `c` (a missing channel reads as the first: mono plays on both sides).
-    pub fn channel(&self, c: usize) -> &[f64] {
+    pub fn channel(&self, c: usize) -> Pcm<'_> {
         let n = self.len();
         let Some(b) = self.bufs.get(c).or_else(|| self.bufs.first()) else {
-            return &[];
+            return Pcm::F64(&[]);
         };
-        // SAFETY: frames below the published length are initialised and never written again.
-        unsafe { std::slice::from_raw_parts(b.ptr, n) }
+        // SAFETY: frames below the published length are initialised and never written again;
+        // the buffer holds samples of the track's storage type.
+        unsafe {
+            match self.storage {
+                Storage::F32 => Pcm::F32(std::slice::from_raw_parts(b.ptr as *const f32, n)),
+                Storage::F64 => Pcm::F64(std::slice::from_raw_parts(b.ptr as *const f64, n)),
+            }
+        }
     }
 
     /// All channels' published frames.
-    pub fn channels(&self) -> Vec<&[f64]> {
+    pub fn channels(&self) -> Vec<Pcm<'_>> {
         (0..self.bufs.len()).map(|c| self.channel(c)).collect()
     }
 
@@ -256,7 +372,12 @@ impl Track {
         let b = if c < self.bufs.len() { &self.bufs[c] } else { &self.bufs[0] };
         debug_assert!(i < self.filled.load(Ordering::Relaxed));
         // SAFETY: see above; `i` is below the published length.
-        unsafe { *b.ptr.add(i) }
+        unsafe {
+            match self.storage {
+                Storage::F32 => f64::from(*(b.ptr as *const f32).add(i)),
+                Storage::F64 => *(b.ptr as *const f64).add(i),
+            }
+        }
     }
 
     /// Block until decoding finished, or `timeout` passed. Returns whether it is complete.
@@ -277,18 +398,25 @@ impl Track {
 }
 
 impl PcmBuf {
-    fn from_vec(v: Vec<f64>) -> Self {
+    fn from_vec<T: Sample>(v: Vec<T>) -> Self {
         let mut v = std::mem::ManuallyDrop::new(v);
-        PcmBuf { ptr: v.as_mut_ptr(), cap: v.capacity() }
+        PcmBuf { ptr: v.as_mut_ptr() as *mut u8, cap: v.capacity() }
     }
 }
 
 impl Drop for Track {
     fn drop(&mut self) {
         let n = *self.filled.get_mut();
+        let storage = self.storage;
         for b in &self.bufs {
-            // SAFETY: each buffer came from a Vec<f64> with this capacity; `n` frames are initialised.
-            unsafe { drop(Vec::from_raw_parts(b.ptr, n.min(b.cap), b.cap)) };
+            // SAFETY: each buffer came from a Vec of the storage type with this capacity;
+            // `n` frames are initialised.
+            unsafe {
+                match storage {
+                    Storage::F32 => drop(Vec::from_raw_parts(b.ptr as *mut f32, n.min(b.cap), b.cap)),
+                    Storage::F64 => drop(Vec::from_raw_parts(b.ptr as *mut f64, n.min(b.cap), b.cap)),
+                }
+            }
         }
     }
 }
@@ -312,7 +440,17 @@ impl TrackWriter {
         for (c, b) in t.bufs.iter().enumerate() {
             let src = block.get(c).unwrap_or(first);
             // SAFETY: [at, at + n) is reserved capacity no reader can see yet; only this writer exists.
-            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), b.ptr.add(at), n) };
+            unsafe {
+                match t.storage {
+                    Storage::F64 => std::ptr::copy_nonoverlapping(src.as_ptr(), (b.ptr as *mut f64).add(at), n),
+                    Storage::F32 => {
+                        let dst = (b.ptr as *mut f32).add(at);
+                        for (j, &v) in src[..n].iter().enumerate() {
+                            *dst.add(j) = v as f32;
+                        }
+                    }
+                }
+            }
         }
         t.filled.store(at + n, Ordering::Release);
         n
@@ -368,6 +506,9 @@ pub trait Sink {
     fn ended(&mut self);
     /// The queued next track became active seamlessly at the exact boundary of the previous track.
     fn gapless_advanced(&mut self) {}
+    /// Per render call: frames that left the engine as the exact samples read from the track
+    /// (every stage at unity or bypassed), and frames that some stage changed.
+    fn fidelity(&mut self, _exact: u32, _processed: u32) {}
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -460,12 +601,15 @@ pub struct Engine {
     tone: ToneControl,
     eq: ParametricEq,
     crossfeed: Crossfeed,
+    convolver: Convolver,
     gain: f64,
     gain_target: f64,
     raw_gain: f64,
     raw_gain_target: f64,
     limiter: TruePeakLimiter,
-    raw_delay: [DelayLine; 2],
+    raw_delay: Vec<DelayLine>,
+    /// Delay added to surround channels while the stereo-only convolver adds its fixed hop.
+    convolution_delay: Vec<DelayLine>,
     analyzer: Option<SpectrumAnalyzer>,
     hop_fraction: f64,
     meter_frame: [f32; METER_STRIDE],
@@ -473,6 +617,8 @@ pub struct Engine {
     latency_total: usize,
     layout_limiter: bool,
     wanted_limiter: bool,
+    layout_convolution: bool,
+    wanted_convolution: bool,
     xf_dir: i32,
     xf_pos: i64,
     xf_len: i64,
@@ -484,13 +630,13 @@ impl Engine {
     pub fn new(cfg: EngineConfig) -> Self {
         let limiter = TruePeakLimiter::new(&LimiterOptions {
             sample_rate: cfg.sample_rate,
-            channels: 2,
+            channels: ENGINE_CHANNELS,
             ceiling_dbtp: cfg.ceiling_dbtp,
             lookahead_ms: cfg.lookahead_ms,
             release_ms: cfg.release_ms,
             oversample: cfg.oversample,
         });
-        let max_delay = limiter.latency_samples;
+        let max_delay = limiter.latency_samples + CONVOLUTION_PARTITION;
         let latency_total = if cfg.limiter_enabled {
             limiter.latency_samples
         } else {
@@ -537,15 +683,14 @@ impl Engine {
             tone,
             eq: ParametricEq::new(cfg.sample_rate),
             crossfeed: Crossfeed::new(cfg.sample_rate),
+            convolver: Convolver::new(cfg.sample_rate),
             gain: 1.0,
             gain_target: 1.0,
             raw_gain: 1.0,
             raw_gain_target: 1.0,
             limiter,
-            raw_delay: [
-                DelayLine::new(latency_total, max_delay),
-                DelayLine::new(latency_total, max_delay),
-            ],
+            raw_delay: (0..ENGINE_CHANNELS).map(|_| DelayLine::new(latency_total, max_delay)).collect(),
+            convolution_delay: (0..ENGINE_CHANNELS).map(|_| DelayLine::new(0, CONVOLUTION_PARTITION)).collect(),
             analyzer: if cfg.analyze_spectrum {
                 Some(SpectrumAnalyzer::new(
                     cfg.fft_size,
@@ -560,6 +705,8 @@ impl Engine {
             latency_total,
             layout_limiter: cfg.limiter_enabled,
             wanted_limiter: cfg.limiter_enabled,
+            layout_convolution: false,
+            wanted_convolution: false,
             xf_dir: 0,
             xf_pos: 0,
             xf_len: (0.006 * cfg.sample_rate).round().max(1.0) as i64,
@@ -678,6 +825,7 @@ impl Engine {
     }
 
     fn swap_source(&mut self, track: Arc<Track>) {
+        self.convolver.reset();
         self.clear_queued();
         self.end_crossfade();
         self.length = track.len();
@@ -733,6 +881,7 @@ impl Engine {
     }
 
     pub fn seek(&mut self, sample: usize) {
+        self.convolver.reset();
         if let Pending::Load { start, .. } = &mut self.pending {
             *start = sample;
             return;
@@ -775,6 +924,22 @@ impl Engine {
     pub fn set_crossfeed(&mut self, level: CrossfeedLevel) {
         self.crossfeed.set(level);
     }
+
+    pub fn set_convolution(&mut self, impulse: Option<PreparedImpulse>, wet: f64, enabled: bool) {
+        self.convolver.set_kernel(impulse, wet);
+        self.set_convolution_state(wet, enabled);
+    }
+
+    pub fn set_convolution_state(&mut self, wet: f64, enabled: bool) {
+        self.convolver.set_wet(wet);
+        self.wanted_convolution = enabled;
+        if self.wanted_convolution != self.layout_convolution {
+            if !self.playing || self.declick == 0 { self.apply_layout(None); }
+            else if self.xf_dir == 0 { self.xf_dir = -1; self.xf_pos = self.xf_len; }
+        }
+    }
+
+    pub fn set_convolution_wet(&mut self, wet: f64) { self.convolver.set_wet(wet); }
 
     /// Parametric EQ (crossfaded in, allocation-free).
     pub fn set_eq(&mut self, s: &EqSettings) {
@@ -850,12 +1015,14 @@ impl Engine {
         if self.wanted_limiter && !self.layout_limiter {
             self.limiter.reset();
         }
+        if self.wanted_convolution != self.layout_convolution { self.convolver.reset(); }
         self.layout_limiter = self.wanted_limiter;
-        self.latency_total = if self.layout_limiter {
-            self.limiter.latency_samples
-        } else {
-            0
-        };
+        self.layout_convolution = self.wanted_convolution;
+        for delay in self.convolution_delay.iter_mut().skip(2) {
+            delay.set_delay(if self.layout_convolution { CONVOLUTION_PARTITION } else { 0 });
+        }
+        self.latency_total = (if self.layout_limiter { self.limiter.latency_samples } else { 0 })
+            + if self.layout_convolution { CONVOLUTION_PARTITION } else { 0 };
         for d in self.raw_delay.iter_mut() {
             d.set_delay(self.latency_total);
         }
@@ -884,7 +1051,20 @@ impl Engine {
         });
     }
 
+    /// Render discrete interleaved channel buffers without folding surround channels into L/R.
+    pub fn render_f64_channels(&mut self, out: &mut [Vec<f64>], sink: &mut dyn Sink) {
+        if out.len() < 2 || out.len() > ENGINE_CHANNELS { return; }
+        let frames = out.iter().map(Vec::len).min().unwrap_or(0);
+        self.render_with_channels(frames, sink, |i, frame| {
+            for (ch, buffer) in out.iter_mut().enumerate() { buffer[i] = frame[ch]; }
+        });
+    }
+
     fn render_with(&mut self, frames: usize, sink: &mut dyn Sink, mut write: impl FnMut(usize, f64, f64)) {
+        self.render_with_channels(frames, sink, |i, frame| write(i, frame[0], frame[1]));
+    }
+
+    fn render_with_channels(&mut self, frames: usize, sink: &mut dyn Sink, mut write: impl FnMut(usize, [f64; ENGINE_CHANNELS])) {
         if self.latency_changed {
             self.latency_changed = false;
             sink.latency(self.latency_total);
@@ -906,13 +1086,20 @@ impl Engine {
         let mut src = self.source.clone();
         let (mut peak_l, mut peak_r, mut sq_l, mut sq_r, mut abs_l, mut abs_r) =
             (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        let mut frame = [0.0f64; 2];
+        let mut frame = [0.0f64; ENGINE_CHANNELS];
+        let mut outgoing_frame = [0.0f64; ENGINE_CHANNELS];
+        let (mut exact_frames, mut processed_frames) = (0u32, 0u32);
 
         for i in 0..frames {
+            frame.fill(0.0);
+            outgoing_frame.fill(0.0);
             // --- source with declick ramp
             let (mut l, mut r) = (0.0f64, 0.0f64);
             let (mut outgoing_l, mut outgoing_r) = (0.0, 0.0);
+            let mut track_crossfade = false;
             let mut pending_swap_gains: Option<(f64, f64)> = None;
+            let mut read = false;
+            let mut declick_full = false;
             if self.playing {
                 if self.declick < self.declick_target {
                     self.declick += 1;
@@ -920,25 +1107,35 @@ impl Engine {
                     self.declick -= 1;
                 }
                 let g = self.declick as f64 / self.declick_samples as f64;
+                declick_full = g == 1.0;
                 if self.pos < self.length {
                     if let Some(t) = src.as_deref() {
+                        read = true;
                         l = t.sample(0, self.pos) * g;
                         r = t.sample(1, self.pos) * g;
+                        for ch in 2..ENGINE_CHANNELS {
+                            if ch < t.channel_count() { frame[ch] = t.sample(ch, self.pos) * g; }
+                        }
                     }
                     self.pos += 1;
                 }
                 // Past the decoded frames of a streaming track: hold position (silence) until they arrive.
                 if self.fade_samples > 0 {
+                    track_crossfade = true;
                     // Equal-power track crossfade; the outgoing track keeps its own normalize gain.
                     let t = (self.fade_index as f64 + 0.5) / self.fade_samples as f64;
                     let g_in = (t * std::f64::consts::FRAC_PI_2).sin();
                     l *= g_in;
                     r *= g_in;
+                    for ch in 2..ENGINE_CHANNELS { frame[ch] *= g_in; }
                     if self.fade_pos < self.fade_length {
                         if let Some(o) = self.fade_source.as_deref() {
                             let g_out = (t * std::f64::consts::FRAC_PI_2).cos() * g;
                             outgoing_l = o.sample(0, self.fade_pos) * g_out;
                             outgoing_r = o.sample(1, self.fade_pos) * g_out;
+                            for ch in 2..ENGINE_CHANNELS {
+                                if ch < o.channel_count() { outgoing_frame[ch] = o.sample(ch, self.fade_pos) * g_out; }
+                            }
                         }
                         self.fade_pos += 1;
                     }
@@ -992,8 +1189,14 @@ impl Engine {
             if self.volume_target == 0.0 && self.volume < 1e-9 {
                 self.volume = 0.0;
             }
+            // The smoothing approaches its target asymptotically: land on it exactly, so 0 dB is
+            // a gain of exactly 1 again after any volume move.
+            if (self.volume_target - self.volume).abs() < 1e-9 {
+                self.volume = self.volume_target;
+            }
             l *= self.volume;
             r *= self.volume;
+            for ch in 2..ENGINE_CHANNELS { frame[ch] *= self.volume; }
 
             // --- raw path (latency-compensated; optional level-match gain)
             self.raw_gain += (self.raw_gain_target - self.raw_gain) * self.volume_coef;
@@ -1002,7 +1205,7 @@ impl Engine {
             }
             let mut raw_l = l * self.raw_gain;
             let mut raw_r = r * self.raw_gain;
-            let overlap = outgoing_l != 0.0 || outgoing_r != 0.0;
+            let overlap = track_crossfade;
             if overlap {
                 let scale = self.volume * self.fade_raw_gain;
                 raw_l += outgoing_l * scale;
@@ -1010,6 +1213,12 @@ impl Engine {
             }
             let raw_l = self.raw_delay[0].tick(raw_l);
             let raw_r = self.raw_delay[1].tick(raw_r);
+            let mut raw_frame = [0.0f64; ENGINE_CHANNELS];
+            raw_frame[0] = raw_l;
+            raw_frame[1] = raw_r;
+            for ch in 2..ENGINE_CHANNELS {
+                raw_frame[ch] = self.raw_delay[ch].tick(frame[ch] * self.raw_gain + outgoing_frame[ch] * self.volume * self.fade_raw_gain);
+            }
 
             // --- processed path: tone -> EQ -> normalize gain -> true-peak limiter
             self.gain += (self.gain_target - self.gain) * self.volume_coef;
@@ -1022,17 +1231,28 @@ impl Engine {
                 let scale = self.volume * self.fade_gain / self.gain.max(1e-6);
                 frame[0] += outgoing_l * scale;
                 frame[1] += outgoing_r * scale;
+                for ch in 2..ENGINE_CHANNELS { frame[ch] += outgoing_frame[ch] * scale; }
             }
-            self.tone.process_frame(&mut frame);
+            let mut stereo = [frame[0], frame[1]];
+            self.tone.process_frame(&mut stereo);
+            frame[0] = stereo[0];
+            frame[1] = stereo[1];
             if !self.eq.is_bypassed() {
                 self.eq.process_frame(&mut frame);
             }
             if !self.crossfeed.is_bypassed() {
-                self.crossfeed.process_frame(&mut frame);
+                let mut stereo = [frame[0], frame[1]];
+                self.crossfeed.process_frame(&mut stereo);
+                frame[0] = stereo[0];
+                frame[1] = stereo[1];
+            }
+            if self.layout_convolution {
+                let (l, r) = self.convolver.process(frame[0], frame[1]);
+                frame[0] = l; frame[1] = r;
+                for ch in 2..ENGINE_CHANNELS { frame[ch] = self.convolution_delay[ch].tick(frame[ch]); }
             }
             if self.gain != 1.0 {
-                frame[0] *= self.gain;
-                frame[1] *= self.gain;
+                for channel in &mut frame { *channel *= self.gain; }
             }
             if self.layout_limiter {
                 self.limiter.process_frame(&mut frame);
@@ -1065,6 +1285,9 @@ impl Engine {
             } else {
                 raw_r + (frame[1] - raw_r) * m
             };
+            for ch in 2..ENGINE_CHANNELS {
+                frame[ch] = if m == 1.0 { frame[ch] } else if m == 0.0 { raw_frame[ch] } else { raw_frame[ch] + (frame[ch] - raw_frame[ch]) * m };
+            }
 
             // --- layout-change dip (limiter switched in/out)
             if self.xf_dir != 0 {
@@ -1075,6 +1298,7 @@ impl Engine {
                 };
                 y_l *= g;
                 y_r *= g;
+                for ch in 2..ENGINE_CHANNELS { frame[ch] *= g; }
                 if self.xf_dir < 0 {
                     self.xf_pos -= 1;
                     if self.xf_pos <= 0 {
@@ -1087,7 +1311,7 @@ impl Engine {
                     self.xf_pos += 1;
                     if self.xf_pos >= self.xf_len {
                         self.xf_dir = 0;
-                        if self.wanted_limiter != self.layout_limiter {
+                        if self.wanted_limiter != self.layout_limiter || self.wanted_convolution != self.layout_convolution {
                             self.xf_dir = -1;
                             self.xf_pos = self.xf_len;
                         }
@@ -1095,7 +1319,30 @@ impl Engine {
                 }
             }
 
-            write(i, y_l, y_r);
+            // --- bit-exactness accounting: did this frame leave exactly as it was read?
+            if read {
+                let path_exact = if m == 1.0 {
+                    self.tone.is_flat()
+                        && self.eq.is_bypassed()
+                        && self.crossfeed.is_bypassed()
+                        && !self.layout_convolution
+                        && self.gain == 1.0
+                        && (!self.layout_limiter || self.limiter.is_unity())
+                } else if m == 0.0 {
+                    self.raw_gain == 1.0
+                } else {
+                    false
+                };
+                if path_exact && declick_full && !track_crossfade && self.volume == 1.0 && self.xf_dir == 0 {
+                    exact_frames += 1;
+                } else {
+                    processed_frames += 1;
+                }
+            }
+
+            frame[0] = y_l;
+            frame[1] = y_r;
+            write(i, frame);
 
             // --- metering in full 64-bit precision
             let (a_l, a_r) = (y_l.abs(), y_r.abs());
@@ -1124,6 +1371,7 @@ impl Engine {
             frames as f32,
         ];
         sink.meter(&self.meter_frame);
+        sink.fidelity(exact_frames, processed_frames);
         if self.visuals_active {
             if let Some(a) = self.analyzer.as_mut() {
                 let mono = &self.mono[..frames];
@@ -1137,6 +1385,7 @@ impl Engine {
         match std::mem::replace(&mut self.pending, Pending::None) {
             Pending::Pause => self.playing = false,
             Pending::Jump(to) => {
+                self.convolver.reset();
                 self.end_crossfade(); // a seek lands in the new track only
                 self.pos = to;
                 self.declick_target = self.declick_samples;
@@ -1151,6 +1400,7 @@ impl Engine {
                 resume,
                 start,
             } => {
+                self.convolver.reset();
                 self.swap_source(track);
                 self.pos = start.min(self.extent());
                 if resume && self.length > 0 {
